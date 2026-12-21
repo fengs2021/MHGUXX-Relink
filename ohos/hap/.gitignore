@@ -1,0 +1,14 @@
+/build/
+/node_modules/
+/local.properties/
+/local.properties
+/.hvigor/
+/.ohos/
+/oh_modules/
+/entry/build/
+/entry/oh_modules/
+/entry/.cxx/
+/entry/libs/
+/entry/src/main/resources/rawfile/
+/.clangd/
+/.idea/

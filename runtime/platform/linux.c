@@ -59,14 +59,16 @@
 #endif
 #endif
 
-#ifdef __ANDROID__
-const char *android_home(void);  // runtime/platform/android.c
+#if defined(__ANDROID__) || defined(__OHOS__)
+const char *android_home(void);  // runtime/platform/android.c, OHOS: ohos.c (the same contract)
 void android_load_env(void);
 void android_first_start(void);
 void android_unpack_assets(void);
 void android_error_box(const char *msg);
 void android_mark_crash(void);   // (the next start offers to share the log)
-// (bionic has execinfo's backtrace() only from Android 13 on: the unwinder's)
+#endif
+#ifdef __ANDROID__
+// (bionic has execinfo's backtrace() only from Android 13 on: the unwinder's; OHOS's musl has execinfo)
 #include <unwind.h>
 typedef struct { void **bt; int n, max; } Unwound;
 static _Unwind_Reason_Code unwind_step(struct _Unwind_Context *uc, void *arg) {
@@ -212,8 +214,8 @@ static void ww_init(void) {
     }
 #endif
     if (!(have & UFFD_FEATURE_PAGEFAULT_FLAG_WP)) { g_ww = -4; return; }
-#ifdef __ANDROID__
-    // Android: not the synchronous way unless asked for (MHGU_WRITE_WATCH=sync / sync-old): the mprotect tracking below
+#if defined(__ANDROID__) || defined(__OHOS__)
+    // Android/OHOS: not the synchronous way unless asked for (MHGU_WRITE_WATCH=sync / sync-old): the mprotect tracking below
     // instead. 0.21.0 on a Mali-G57 MC2 phone (Vulkan 1.1, a kernel before 6.4: "chunks backed whole") drew the Main
     // Menu's lower half as a UI texture sheet, some players only: a quad drawn with old vertex data, which the vertex
     // cache reuses while the tracking says its pages weren't written. Write protection by page table bit can be lost
@@ -256,7 +258,7 @@ static bool chunk_back(uint64_t base) {
     return true;
 }
 
-#if defined(__ANDROID__) && defined(HAVE_UFFD_WP)
+#if (defined(__ANDROID__) || defined(__OHOS__)) && defined(HAVE_UFFD_WP)
 // Android: env.txt (MHGU_NO_WRITE_WATCH...) is only read in plat_init, so the tracking starts there, and the chunks
 // already backed by then are registered now (filled first where untouched pages can't be protected). No guest code
 // runs yet; a chunk backed meanwhile registers itself (twice is harmless).
@@ -692,8 +694,8 @@ bool plat_reserve_guest(uint64_t base, uint64_t size) {
     if (p != (void *)(uintptr_t)base) return false;
     g_lo = base;
     g_hi = base + size;
-#ifndef __ANDROID__
-    ww_init();  // (Android: ww_start_late, in plat_init)
+#if !defined(__ANDROID__) && !defined(__OHOS__)
+    ww_init();  // (Android/OHOS: ww_start_late, in plat_init)
     wt_decide();
 #endif
     struct sigaction sa = {0};
@@ -893,7 +895,7 @@ void plat_init(void) {
     // send() on a dropped Local Play connection gives EPIPE here instead of killing the process: Windows reports
     // WSAEPIPE to the caller, which is what nn::socket expects.
     signal(SIGPIPE, SIG_IGN);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(__OHOS__)
     // Android starts apps with umask 077: folders made here (save, mods, cheats...) would be the app's alone, and
     // nothing could put files in them over USB or adb (group ext_data_rw: the files folder's)
     umask(007);
@@ -939,7 +941,7 @@ static bool g_own_log;
 void plat_standalone(void) {
     char exe[PATH_MAX];
     const char *home = getenv("MHGU_HOME");
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(__OHOS__)
     if (!home || !*home) home = android_home();
 #endif
     if (home && *home) {
@@ -949,7 +951,7 @@ void plat_standalone(void) {
         char *s = strrchr(exe, '/');
         if (s) { *s = 0; if (chdir(exe) != 0) { /* the folder we are in will do */ } }
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(__OHOS__)
     android_unpack_assets();  // (pipelines.list and bonus/system, which a PC release has beside the exe)
 #endif
     if (!isatty(STDERR_FILENO)) {
@@ -971,7 +973,7 @@ static bool mkdir_p(const char *path) {
 }
 
 bool plat_user_dir(char *buf, size_t size) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(__OHOS__)
     snprintf(buf, size, "%s", android_home());  // (one folder for everything: the app's own)
     return true;
 #endif
@@ -1071,7 +1073,7 @@ bool plat_file_stamp(const char *path, uint64_t *size, int64_t *mtime, int64_t *
 
 void plat_error_box(const char *msg) {
     rt_log("\n*** %s\n", msg);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(__OHOS__)
     android_error_box(msg);
     return;
 #endif
@@ -1110,7 +1112,7 @@ void plat_error_box(const char *msg) {
 // "X Error of failed request" and exits the process. SDL already copes with the request failing (no device info:
 // the event is dropped), so that one error is let through; every other X error still goes to the handler before.
 // libX11 is SDL's own copy (it opens it at run time): RTLD_NOLOAD, nothing is loaded that SDL didn't.
-#ifndef __ANDROID__
+#if !defined(__ANDROID__) && !defined(__OHOS__)
 typedef struct {  // (Xlib's XErrorEvent)
     int type;
     void *display;
@@ -1135,7 +1137,7 @@ static int x11_error(void *display, XErrorEvent_ *e) {
 #endif
 
 void plat_x11_display(void *display) {
-#ifndef __ANDROID__
+#if !defined(__ANDROID__) && !defined(__OHOS__)
     static bool done;
     if (!display || done) return;
     done = true;
@@ -1154,7 +1156,7 @@ void plat_x11_display(void *display) {
 }
 
 void plat_fatal_notice(void) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(__OHOS__)
     android_mark_crash();
 #endif
     if (g_own_log)
@@ -1221,7 +1223,7 @@ static void fault_handler(int sig, siginfo_t *si, void *uc) {
 #else
     if (plat_committed(sp, &end) && end - sp >= 8) lr = *(const uint64_t *)(uintptr_t)sp;
 #endif
-#ifndef __ANDROID__
+#if !defined(__ANDROID__) && !defined(__OHOS__)
     // In the loader while it opens the game code: a page of the file it couldn't read (cut short after the check in
     // gamelib.c, or a read error from the drive: an SD card). The player is told that, not sent to a crash log.
     extern const char *volatile g_gamelib_loading;  // (runtime/gamelib.c)

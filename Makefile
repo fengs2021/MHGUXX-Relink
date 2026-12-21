@@ -17,8 +17,9 @@ ABI      ?= arm64-v8a
 
 GAME     ?= ../mhgu/game
 GEN      ?= generated
-B        ?= $(if $(ANDROID),build-android,build)
-O        ?= $(if $(ANDROID),obj-android/$(ABI),obj)
+OHOS     := $(filter ohos,$(PLATFORM))
+B        ?= $(if $(ANDROID),build-android,$(if $(OHOS),build-ohos,build))
+O        ?= $(if $(ANDROID),obj-android/$(ABI),$(if $(OHOS),obj-ohos/$(ABI),obj))
 CC       := clang
 CXX      := clang++
 # x86-64-v2: SSE4.2 + POPCNT (Nehalem / AMD FX or newer), so CPUs without AVX2 (Sandy / Ivy Bridge, FX) run the game
@@ -80,8 +81,9 @@ endif
 # libusb, LGPL) when one is plugged in; bundle ships it. SDL3=system links MSYS2's SDL3.dll instead.
 SDL3          ?= bundled
 SHADERC       ?= $(if $(filter windows,$(PLATFORM)),system,bundled)
-SDL3_VER      := 3.4.18
-SDL3_SHA256   := 9c75cf16330322c217dedd2e0609f1124f1b54b8633e763467b4684d0f4334a3
+# OHOS needs SDL's OpenHarmony backend (merged upstream 2026-09): the preview-3.5.2 release has it; 3.4.x does not
+SDL3_VER      := $(if $(filter ohos,$(PLATFORM)),3.5.2,3.4.18)
+SDL3_SHA256   := $(if $(filter ohos,$(PLATFORM)),344e93814dc2cb5b64af5f7e5c239e6e20330c088f921a1813bb863ac4c43350,9c75cf16330322c217dedd2e0609f1124f1b54b8633e763467b4684d0f4334a3)
 SDL3_TAR      := third_party/sdl3/SDL3-$(SDL3_VER).tar.gz
 SDL3_DIR      := $(O)/sdl3-$(SDL3_VER)
 ifeq ($(PLATFORM),windows)
@@ -170,6 +172,8 @@ ICON_RES := $(O)/icon.res.o
 UPD_ICON_RES := $(O)/updater-icon.res.o
 else ifeq ($(PLATFORM),android)
 include android/android.mk
+else ifeq ($(PLATFORM),ohos)
+include ohos/ohos.mk
 else
 EXE      := $(B)/mhguxx-relink
 OSFLAGS  :=
@@ -286,7 +290,7 @@ endif
 endif
 
 all: $(EXE) $(if $(strip $(GEN_SRC)),$(GAMELIB)) $(UPDATER) $(if $(filter windows,$(PLATFORM)),bundle) \
-     $(if $(ANDROID),apk,data licenses pipelist cjkfont)
+     $(if $(filter ohos,$(PLATFORM)),ohos-hap,$(if $(ANDROID),apk,data licenses pipelist cjkfont))
 
 # Host-only INI/settings regression test: no game dump or generated code required.
 .PHONY: test-settings
@@ -543,7 +547,8 @@ $(1):
 endef
 $(eval $(call FETCH,$(FFMPEG_TAR),https://ffmpeg.org/releases/ffmpeg-$(FFMPEG_VER).tar.xz,$(FFMPEG_SHA256)))
 $(eval $(call FETCH,$(ZSTD_TAR),https://github.com/facebook/zstd/releases/download/v$(ZSTD_VER)/zstd-$(ZSTD_VER).tar.gz,$(ZSTD_SHA256)))
-$(eval $(call FETCH,$(SDL3_TAR),https://github.com/libsdl-org/SDL/releases/download/release-$(SDL3_VER)/SDL3-$(SDL3_VER).tar.gz,$(SDL3_SHA256)))
+SDL3_URL_TAG := $(if $(filter ohos,$(PLATFORM)),preview-,release-)$(SDL3_VER)
+$(eval $(call FETCH,$(SDL3_TAR),https://github.com/libsdl-org/SDL/releases/download/$(SDL3_URL_TAG)/SDL3-$(SDL3_VER).tar.gz,$(SDL3_SHA256)))
 $(eval $(call FETCH,third_party/shaderc/shaderc-$(SHADERC_VER).tar.gz,https://github.com/google/shaderc/archive/refs/tags/v$(SHADERC_VER).tar.gz,f06ce5bcca94e5df7f34e115743597d0ad2e13c5fe9213c67dc8c76031241947))
 $(eval $(call FETCH,third_party/shaderc/glslang-$(GLSLANG_VER).tar.gz,https://github.com/KhronosGroup/glslang/archive/refs/tags/$(GLSLANG_VER).tar.gz,9c09b901149c729df745057dafa815278aaa101b84d2b6e14f16a42de52f97f2))
 $(eval $(call FETCH,third_party/shaderc/SPIRV-Tools-$(SPIRV_VER).tar.gz,https://github.com/KhronosGroup/SPIRV-Tools/archive/refs/tags/vulkan-sdk-$(SPIRV_VER).tar.gz,e6c83a215538fbfd265ccf398d3877985055df1273dbed73912bd05307664688))

@@ -1,0 +1,9 @@
+{
+  "modelVersion": "6.0.0",
+  "version": "1.0.0",
+  "description": "MHGUXX-Relink for OpenHarmony: SDL3 OpenHarmony backend drives the game.",
+  "dependencies": {
+  },
+  "devDependencies": {
+  }
+}
