@@ -586,6 +586,12 @@ static VkPresentModeKHR present_mode(void) {
     const char *e = getenv("MHGU_VK_PRESENT"), *v = getenv("MHGU_VSYNC");
     if (!e && v) e = atoi(v) ? "fifo" : "immediate";
     if (!e) e = swapchain_vsync == VSYNC_SMOOTH ? "fifo" : swapchain_vsync ? "mailbox" : "immediate";  // (mhguxx-relink.ini VSync)
+#ifdef MHGU_OHOS
+    // Frame generation's two presents per game frame need strict queue order: MAILBOX keeps the newest image
+    // only, so the pair interleaves and the picture flickers (final5). FIFO shows one image per vsync, the
+    // cadence vi.c paces for. Explicit MHGU_VK_PRESENT still wins above.
+    if (!getenv("MHGU_VK_PRESENT") && vk_framegen_wants_fifo()) e = "fifo";
+#endif
     VkPresentModeKHR want = !strcmp(e, "fifo") ? VK_PRESENT_MODE_FIFO_KHR
                           : !strcmp(e, "immediate") ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_MAILBOX_KHR;
     uint32_t n = 0;
@@ -729,6 +735,7 @@ static VkRenderPass window_pass(VkFormat fmt, bool clear, VkImageLayout final) {
                                  .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
                                  .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
                                  .finalLayout = final};
+
     VkAttachmentReference ref = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
     VkSubpassDescription sp = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = 1, .pColorAttachments = &ref};
     VkSubpassDependency dep = {.srcSubpass = VK_SUBPASS_EXTERNAL, .dstSubpass = 0,
@@ -872,6 +879,42 @@ static void recreate_swapchain(void) {
 }
 
 VkRenderPass vk_window_pass(void) { return sc_pass; }
+
+// A pass compatible with sc_pass but preserving the window image's contents (LOAD, initial
+// COLOR_ATTACHMENT_OPTIMAL, final PRESENT_SRC_KHR): framegen's second present draws the overlay over the
+// blitted generated frame with it. Pipeline compatibility ignores loadOp/initial/final layouts, so the
+// overlay's sc_pass pipelines render on it unchanged.
+VkFramebuffer vk_window_fb(uint32_t img) { return sc_fb[img]; }  // (framegen's second present: the overlay pass)
+
+VkRenderPass vk_window_load_pass(void) {
+    static VkRenderPass rp;
+    VkFormat fmt;
+    {   // the swapchain's own format (same one sc_pass was made for on the SDR path)
+        uint32_t n = 0;
+        vkGetPhysicalDeviceSurfaceFormatsKHR(g_vk.phys, g_vk.surface, &n, NULL);
+        VkSurfaceFormatKHR sf[8] = {0};
+        if (n > 8) n = 8;
+        vkGetPhysicalDeviceSurfaceFormatsKHR(g_vk.phys, g_vk.surface, &n, sf);
+        fmt = n ? sf[0].format : VK_FORMAT_B8G8R8A8_UNORM;
+    }
+    VkAttachmentDescription a = {.format = fmt, .samples = VK_SAMPLE_COUNT_1_BIT,
+                                 .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                                 .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                                 .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                                 .initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                 .finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR};
+    VkAttachmentReference ref = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription sp = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = 1, .pColorAttachments = &ref};
+    VkSubpassDependency dep = {.srcSubpass = VK_SUBPASS_EXTERNAL, .dstSubpass = 0,
+                               .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                               .dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                               .srcAccessMask = VK_ACCESS_ALL_WRITES,
+                               .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT};
+    VkRenderPassCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 1,
+                                 .pAttachments = &a, .subpassCount = 1, .pSubpasses = &sp, .dependencyCount = 1, .pDependencies = &dep};
+    if (!rp) VK_CHECK(vkCreateRenderPass(g_vk.dev, &ci, NULL, &rp));
+    return rp;
+}
 
 // ================================================================== frames
 // Acquire semaphores rotate per frame in flight; a slot is reused once the submission that waited on it is done.
