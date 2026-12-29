@@ -69,14 +69,13 @@
 #define TOUCH_HIDE_WITH_CONTROLLER_DEFAULT_INI "Off"
 #endif
 
-// [Graphics] FrameGen / Upscale exist only on OHOS (g_settings rows are under MHGU_OHOS): keep them out of the
-// default ini on other platforms, where config_load would log them as unknown settings.
+// [Graphics] FrameGen exists only on OHOS (its g_settings row is under MHGU_OHOS); the upscaler's
+// [Graphics] AccelPreset exists on every platform. Keep FrameGen out of the default ini elsewhere, where
+// config_load would log it as an unknown setting.
 #if defined(MHGU_OHOS)
 #define OHOS_GFX_DEFAULT_INI \
     "; Frame generation (Graphics Accelerate Kit, Vulkan interpolation, HarmonyOS): On / Off.\n" \
-    "FrameGen = Off\n" \
-    "; XEngine upscaler (HarmonyOS): On / Off.\n" \
-    "Upscale = On\n"
+    "FrameGen = Off\n"
 #else
 #define OHOS_GFX_DEFAULT_INI ""
 #endif
@@ -118,7 +117,6 @@
     .fsr_animsurf = 1,                                                                              \
     .upscaler_method = UPSCALER_FSR3,                                                               \
     .accel_preset = ACCEL_BALANCED,                                                                 \
-    .upscale = 1,                                                                                   \
     .ohos_framegen = 0,                                                                             \
     /* [Graphics] */                                                                                \
     .draw_distance = 1.0f,                                                                          \
@@ -1242,7 +1240,6 @@ const ConfigSetting g_settings[] = {
     {"Graphics", "AccelPreset", SET_CHOICE, F(accel_preset), 0, 0, 0, "Off,Balanced,Quality", NULL, true, ERR_ACCEL},
 #if defined(MHGU_OHOS)
     ON_OFF("Graphics", "FrameGen", ohos_framegen, false),
-    ON_OFF("Graphics", "Upscale", upscale, true),
 #endif
     {"Upscaler", "FrameGeneration", SET_CHOICE, F(framegen), 0, 0, 0, "Off|off|0|false|no,Light|light|on|1|true|yes,FSR|fsr|fsr3|2", NULL, true,
      ERR_UPSCALER},
@@ -2005,7 +2002,6 @@ void config_load(void) {
     if ((e = getenv("MHGU_ACCEL_PRESET"))) config_parse(config_setting("AccelPreset"), e, &g_config);
 #if defined(MHGU_OHOS)
     if ((e = getenv("MHGU_FRAMEGEN"))) config_parse(config_setting("FrameGen"), e, &g_config);
-    if ((e = getenv("MHGU_UPSCALE"))) config_parse(config_setting("Upscale"), e, &g_config);
 #endif
     if ((e = getenv("MHGU_FSR"))) g_config.fsr = atoi(e) != 0;  // (test runs: MHGU_FSR=0|1, MHGU_FSR_QUALITY=quality...)
     if ((e = getenv("MHGU_UPSCALER"))) config_parse(config_setting("Method"), e, &g_config);
@@ -2016,16 +2012,15 @@ void config_load(void) {
     if ((e = getenv("MHGU_FSR_SHARPNESS")) && strtof(e, NULL) >= 0.0f && strtof(e, NULL) <= 1.0f) g_config.fsr_sharpness = strtof(e, NULL);
     if ((e = getenv("MHGU_FSR_REACTIVE")) && strtof(e, NULL) >= 0.0f && strtof(e, NULL) <= 1.0f) g_config.fsr_reactive = strtof(e, NULL);
 #if defined(MHGU_OHOS)
-    // HarmonyOS: two independent switches - Upscale (XEngine) and FrameGen (Graphics Accelerate) - at the top of
-    // the HMOS settings page. The XEngine machinery keys off g_config.fsr and accel_preset, so Upscale writes both:
-    // on => fsr=1 + ACCEL_BALANCED (XEngine spatial upscale, adaptive VRS on); off => fsr=0 + ACCEL_OFF.
-    // accel_preset stays in the ini for old configs but has no UI any more.
-    if (g_config.upscale) {
-        g_config.fsr = 1;
-        g_config.accel_preset = ACCEL_BALANCED;
-    } else {
+    // HarmonyOS: the HMOS settings page shows the upscaler as a three-tier choice (Off / Balanced / Quality) and
+    // frame generation as its own switch. This is the upstream rule, unchanged: Off => fsr=0; otherwise fsr=1 and
+    // Quality also picks FSRQuality 1.5x (XEG NeuralUpscale's recommended upper bound).
+    if (g_config.accel_preset == ACCEL_OFF) {
         g_config.fsr = 0;
-        g_config.accel_preset = ACCEL_OFF;
+    } else {
+        g_config.fsr = 1;
+        if (g_config.accel_preset == ACCEL_QUALITY && !getenv("MHGU_FSR_QUALITY"))
+            g_config.fsr_quality = FSR_QUALITY;  // XEG NeuralUpscale recommends <= 1.5x (FSRQuality = 1.5)
     }
 #endif
     if (g_config.hdr && g_config.fsr) {  // (FSR's input stays 8-bit: the picture would be SDR-bright, nvn/vulkan/hdr.c)

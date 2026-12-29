@@ -2772,7 +2772,7 @@ void reset_section() {
 #if defined(__ANDROID__) || defined(MHGU_OHOS)
     case ANDROID_PAGE:  // (OHOS: the same page; without this, Save silently dropped its rows' edits)
 #if defined(MHGU_OHOS)
-        c.upscale = f.upscale;
+        c.accel_preset = f.accel_preset;
         c.ohos_framegen = f.ohos_framegen;
 #endif
         SDL_strlcpy(c.save_dir, f.save_dir, sizeof c.save_dir);
@@ -3870,11 +3870,13 @@ std::vector<Row> main_rows() {
         // (OHOS: the same page. Its body already had MHGU_OHOS branches, but this outer guard kept the whole case
         // out of OHOS builds, so page 10 drew an empty tab.)
 #if defined(MHGU_OHOS)
-        // HarmonyOS GPU acceleration, top of the HMOS page: XEngine upscaler and frame generation as two separate
-        // switches (no "preset" any more). Adaptive VRS is part of the upscaler (on while the upscaler is on).
+        // HarmonyOS GPU acceleration, top of the HMOS page: the upscaler is a three-tier choice (Off / Balanced =
+        // XEngine spatial upscale / Quality = XEngine AI upscale; adaptive VRS on for Balanced and Quality), and
+        // frame generation is a switch of its own.
         header(r, "accel.header", tr("Upscale / Frame generation"));
-        add_bool(r, "xeg.upscale", tr("Upscaler (XEngine)"), &c.upscale, ini("Upscale"));
-        r.back().help = tr("XEngine spatial upscale (Vulkan). Enlarges the 3D picture to the screen size and turns on adaptive VRS.");
+        add_choice(r, "accel.preset", tr("Upscaler (XEngine)"), c.accel_preset, {tr("Off"), tr("Balanced"), tr("Quality")},
+                   [](int v) { c.accel_preset = v; }, ini("AccelPreset"));
+        r.back().help = tr("Off: plain scaling; Balanced: XEngine spatial upscale; Quality: XEngine AI upscale. Adaptive VRS on for Balanced/Quality");
         add_bool(r, "framegen", tr("Frame generation (interpolation)"), &c.ohos_framegen, ini("FrameGen"));
         r.back().help = tr("Graphics Accelerate Kit interpolation (Vulkan). On-screen rate = render rate x 2; independent of the upscaler.");
 #endif
