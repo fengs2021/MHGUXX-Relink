@@ -32,9 +32,11 @@
 
 # MHGUXX-Relink
 
-A native recompilation runtime for **Monster Hunter** on Nintendo Switch. It currently runs **Monster Hunter
-Generations Ultimate** (Switch, version 1.4.0); the **XX** in the name is because the runtime is being extended to
-run **Monster Hunter XX** (Switch) as well. MHXX support is planned, not available yet.
+A native recompilation runtime for **Monster Hunter** on Nintendo Switch. The same **MHGUXX-Relink** entry runs
+**Monster Hunter Generations Ultimate** (Switch, 1.4.0) and **Monster Hunter XX** (Switch, 1.5.1): the desktop
+program and the Android app show a game selector, then start the chosen runtime. The MHXX runtime is vendored under
+`mhxx/` from [MHXXRecomp](https://github.com/SDK1175/MHXXRecomp); each game needs its own game files and generated
+game code. See [docs/SHARED-LAUNCHER.md](docs/SHARED-LAUNCHER.md). HarmonyOS currently runs MHGU only.
 
 The game's 32-bit ARM code is statically recompiled to C and run on a host runtime. Switch system services and the
 NVN graphics API are reimplemented on Windows, Linux, Android and HarmonyOS phones, with Vulkan for rendering. **HarmonyOS PC (2in1 / x86_64) is supported** via `PLATFORM=ohos-x86_64` (`ohos/ohos-x86_64.mk`), with keyboard/mouse and windowed 2in1 mode; see [HarmonyOS](#harmonyos).
@@ -50,15 +52,21 @@ NVN graphics API are reimplemented on Windows, Linux, Android and HarmonyOS phon
 | --- | --- |
 | **Graphics** | Resolution, render resolution (supersampling), MSAA, FXAA, FSR 3.1 upscaling, HDR output, VSync, longer draw distance |
 | **Screens** | Any widescreen aspect ratio (16:10, 16:9 or anything wider), with HUD adjustment options for ultrawide |
+| **Launcher tools** | The same entry also has `--install-mod <zip>`, `--clean-cache`, `--report` and `--check-pc`; save backups and cloud saves live in the settings menu. Details: [docs/GAME-INSTALL.md](docs/GAME-INSTALL.md) |
+| **Game file install** | The same `mhguxx-relink` entry installs your own game NSP/XCI, its 1.4.0 update NSP and `prod.keys` into `data/` (`--install-game`, `--install-update`, `--install-keys`, optional `--install-patch`). No separate launcher; details: [docs/GAME-INSTALL.md](docs/GAME-INSTALL.md) |
+| **High-resolution textures** | Dump the game's textures (`[Graphics] TextureDump`) and load upscaled PNG packs (`[Graphics] TexturePack`, Auto / Off / Gear / All). `make texextract` and `tools/texpack/upscale.py` make a pack; details: [docs/HIGH-RES-TEXTURES.md](docs/HIGH-RES-TEXTURES.md) |
 | **Streamer mode** | A live input display (keyboard+mouse or controller, following the device last used or fixed; lights held keys/buttons/triggers/stick directions and analog stick positions, names extra buttons such as back paddles; a mouse movement gauge with an optional trail; last-8 input history with APM, total presses (KEYS) and best combo (COMBO), with KEYS/COMBO saved across runs and resettable; separate corner, Small/Medium/Large size and opacity for the controller and the keyboard, plus a compact keyboard; Dark/Blue/Gold/Hunter/Bright/Custom themes, Custom with user background/accent/live colours; privacy mask that hides friend codes, session codes and save paths in the menu and the cloud panel's account, password and status paths) for streams and recordings; F1 > Display > Streamer mode. Details: [docs/STREAMER-MODE.md](docs/STREAMER-MODE.md) |
 | **Frame rate** | Framerates anywhere between 30-240 fps, with fixes for bugs that GU normally has on emulators at high frame rates |
-| **Controls** | Almost any controller is supported (SDL), as well as native keyboard+mouse support. |
-| **Touch controls (Android / HarmonyOS phones)** | On-screen sticks (the right stick and D-pad start hidden behind toggle buttons), camera drag, face and shoulder buttons, six optional combined buttons (also pressable from a controller button/back paddle or keyboard key, even with Touch controls off) and shortcuts, with 32 icon sets (113 icons each), icons that follow your weapon, complete drawn/sheathed state, style and Prowler, Hunter Art taps, item-bar swipe/tap, monster lock-on (target icon tap/hold, R3, padlock button) and a localized layout editor; on Android a connected controller hides the touch controls automatically and disconnecting brings them back (`[Touch] HideWithController`, on by default, can be turned off). Details: [docs/TOUCH-CONTROLS.md](docs/TOUCH-CONTROLS.md) |
+| **Controls** | Almost any controller is supported (SDL), as well as native keyboard+mouse support. Controllers with motion sensors expose their gyro and accelerometer as the game's six-axis sensor for mods (`[Controls] Gyro`). |
+| **Button prompts** | In-game button prompts (hints, HUD, item bar, lobby) as Xbox / PlayStation / Switch or keyboard and mouse, following your bindings (`[Controls] GameButtons`). |
+| **Touch controls (Android / HarmonyOS phones)** | On-screen sticks (the right stick and D-pad start hidden behind toggle buttons), direct-angle camera drag with a camera speed setting (`[Touch] CameraSpeed`), face and shoulder buttons with a per-button toggle/hold mode (tap once to hold, tap again to release), six optional combined buttons (also pressable from a controller button/back paddle or keyboard key, even with Touch controls off) and shortcuts, with 32 icon sets (113 icons each), icons that follow your weapon, complete drawn/sheathed state, style and Prowler, Hunter Art taps, item-bar swipe/tap, monster lock-on (target icon tap/hold, R3, padlock button) and a localized layout editor; on Android a connected controller hides the touch controls automatically and disconnecting brings them back (`[Touch] HideWithController`, on by default, can be turned off). Details: [docs/TOUCH-CONTROLS.md](docs/TOUCH-CONTROLS.md) |
 | **Cloud saves (Windows / Linux / Android / HarmonyOS phones)** | **MHGU CLOUD**: back up, upload, download and restore your save with JianguoYun (Nutstore) WebDAV, keep local ZIP archives, and convert between MHGU and 3DS MHXX saves in either direction. Windows and Linux open the panel inside the settings menu; Android and HarmonyOS phones use the full-screen page. On Android and HarmonyOS phones, finishing a game save offers to upload a fresh cloud copy right away, and downloaded saves are staged and applied safely at the next start (cloud-save improvements and automatic cloud-save prompt adapted from XTH). Details: [cloud/README.md](cloud/README.md) |
 | **Multiplayer** | Online play through the "Local Wireless" feature. Comes preloaded with an online server, but you can also host your own or directly connect to friends by forwarding port 39500. |
+| **Voice chat** | Push-to-talk / always-on voice chat with noise suppression (RNNoise), per-player volume and the speaker's hunter name, on builds linked with Opus (Windows and Linux; builds without Opus have it off). |
 | **Federated hub servers** | The hub server comes as the original Go implementation and as Go, Python and Rust **MHGF v3** federated implementations for linking hubs across servers over TLS with signed advertisements and direct/relayed peers: [server/README.md](server/README.md), [docs/FEDERATION.md](docs/FEDERATION.md) |
 | **Multiplayer options** | Small monsters are synced between players, monster HP optionally scaled by player count, Village quests playable in Multiplayer Hubs, Urgent and Deviant Quest credit for everyone. **Mid-join** (adapted from XTH): players already together in a room can join a quest that is already in progress from the Network settings page (see [docs/MIDJOIN.md](docs/MIDJOIN.md)) |
-| **Quality of life** | Fast-forward unskippable cutscenes with A, an in-game PC settings menu (F1 or `Plus`+`Minus`), Discord Rich Presence |
+| **Quality of life** | Fast-forward unskippable cutscenes with A, an in-game PC settings menu (F1 or `Plus`+`Minus`), Discord Rich Presence, a lower frame rate while another window has focus (`[Performance] BackgroundFPS`), and an in-game notice when a newer release is on GitHub (`[Application] UpdateNotice`) |
+| **Late join** | Experimental: quests in a hub can be joined after they have departed, if every hunter in them has the option on (emulator players in a crossplay hub: the [Late Join plugin](https://github.com/Huss3A/MHGU-LateJoin)). The Quest Board shows which can. |
 | **Lag compensation** | Networking fixes and improved netcode, similar to newer-gen Monster Hunter games. |
 | **Custom drivers (Android)** | The settings' Android tab runs the game on a Vulkan driver you supply (a Mesa Turnip build, say): `drivers/` folder, `.zip` import, system driver when none is chosen. Details: [docs/CUSTOM-DRIVERS.md](docs/CUSTOM-DRIVERS.md) |
 | **Mods** | [Forge plugins](#mods) and [Runtime Mods](#runtime-mods-rm-api-lua--wasm--native) (Lua, Native and WASM) can coexist. Register weapons, styles, Hunter Arts, monsters, quests and maps with Relink’s built-in registry. |
@@ -66,9 +74,11 @@ NVN graphics API are reimplemented on Windows, Linux, Android and HarmonyOS phon
 
 **For AMD FSR 4 support, use this module: https://github.com/Huss3A/mhguxx-relink-fsr4-module**
 
+Feature parity with the vendored MHXX runtime and what is still being ported: [docs/XX-PORT-PARITY.md](docs/XX-PORT-PARITY.md).
+
 ## Requirements
 
-- OS: Windows 10/11 64-bit, or Linux 64-bit with glibc 2.39 or newer. The following Linux distros are known to work (Vulkan support required):
+- OS: Windows 7 or higher 64-bit, or Linux 64-bit with glibc 2.39 or newer. The following Linux distros are known to work (Vulkan support required):
     - Ubuntu 24.04
     - Linux Mint 22
     - Debian 13
@@ -267,13 +277,15 @@ Every setting is also in `mhguxx-relink.ini`, with a comment above each one that
   Quality / Balanced / Performance / UltraPerformance), `Sharpness`. The upscaler replaces MSAA and FXAA while it
   is on. SGSR 2 is Qualcomm's mobile upscaler for Adreno GPUs. Details: `docs/FSR-PORT.md`, `docs/SGSR2-PORT.md`
 - `[Graphics]`: `DrawDistance` (how far away people in the villages and the Hubs are still drawn: 1 = the game's,
-  2 = twice as far, 0.5 = half, 0 = no limit; up to 10)
+  2 = twice as far, 0.5 = half, 0 = no limit; up to 10), `TextureDump` (save the game's textures to
+  `textures/dump/`), `TexturePack` (Auto / Off / Gear / All: load upscaled pictures from `textures/load/`; see
+  [docs/HIGH-RES-TEXTURES.md](docs/HIGH-RES-TEXTURES.md))
 - `[HDR]`: `HDR` (Off / On, default Off: native HDR10 or scRGB output on an HDR display, a port of the RenoDX HDR mod
   for this game; turn HDR on in the system's display settings first), `PeakBrightness`, `GameBrightness`,
   `UIBrightness` (nits), `ToneMapper` (Vanilla / None / RenoDRT), `GammaCorrection` (Off / 2.2 / BT.1886),
   `Exposure`, `Highlights`, `Shadows`, `Contrast`, `Saturation`, `HighlightSaturation`, `Flare`, `Bloom`,
   `UnclampedScene`, `HDRFormat` (ini only). Use it with FSR off. Details: [docs/HDR.md](docs/HDR.md)
-- `[Performance]`: `FPS` (30 to 240), `VSync` (Off / On / Smooth. On, "Low latency" in the settings menu: no tearing and little delay, but with FPS at your
+- `[Performance]`: `FPS` (30 to 240), `BackgroundFPS` (0 to 240, default 30: the frame rate limit while another window has focus, so the graphics card is left for it; 0 = the same as `FPS`), `VSync` (Off / On / Smooth. On, "Low latency" in the settings menu: no tearing and little delay, but with FPS at your
   monitor's refresh rate it can stutter now and then. Smooth: every frame is shown in turn, the steadiest picture at
   that FPS, with a frame more delay. Above your monitor's refresh rate, turn VSync off), `ShaderPrewarm`
   (On / Off: translate all of the game's shaders in the background at startup, so fewer things are drawn black the
@@ -285,7 +297,9 @@ Every setting is also in `mhguxx-relink.ini`, with a comment above each one that
   right corner while the game starts up and prepares its shaders; only in the ini, not in the settings menu)
 - `[Controls]`: `FaceButtons` (Position / Label), `MenuConfirm` (the settings menu's confirm button),
   `BackgroundInput` (On / Off: the controller keeps working while the game's window is in the background, such as
-  with a wiki in front of it; default On), `ComboInputWindow` (Lenient / Strict: how long the game waits for a
+  with a wiki in front of it; default On), `Gyro` (On / Off: the controller's motion sensors as the game's six-axis
+  sensor, for mods; default On), `GameButtons` (Auto / Switch / Xbox / PlayStation / Keyboard: the controller pictures in
+  the game's own prompts; Keyboard uses the keyboard and mouse prompts), `ComboInputWindow` (Lenient / Strict: how long the game waits for a
   second button for inputs like the Hunting Horn's X+A; Lenient, the default, as long as at 30 fps at any frame
   rate, Strict a fixed number of frames, shorter the higher the frame rate)
 - `[Mouse]`: `MouseSensitivity` (1 = default, 0.1 to 10)
@@ -294,7 +308,10 @@ Every setting is also in `mhguxx-relink.ini`, with a comment above each one that
   each other's hubs; empty = public), `SyncSmallMonsters`,
   `ShareUrgentCredit` (default On: an Urgent quest someone else posted counts for you too when you clear it, if you
   have unlocked it yourself), `ShareDeviantCredit` (default On: the same for Deviant / Special Permit quests, so the
-  next level unlocks for you too), `AcceptModdedDamage` (default Off: use the hit reports of hunters whose weapon,
+  next level unlocks for you too), `AllowLiveJoin` (default On: allow joining and being joined to quests in progress),
+  `LateJoin` (default On: experimental; a quest in a hub can still be joined after its host has departed, if every
+  hunter in it has the option on; emulator players in a crossplay hub need the Late Join plugin), `AcceptModdedDamage`
+  (default Off: use the hit reports of hunters whose weapon,
   style, moves or damage your game doesn't have, for rooms where players use different mods; this trusts their damage
   numbers, so use it only with people you trust, and turn `AutokickCheaters` off too)
 - `[Monster HP]`: factors on monster HP and part HP (flinches, breaks, severs) for 1 to 4 hunters in Hub quests, and per-quest exceptions (default: all 1, the
@@ -314,18 +331,21 @@ Every setting is also in `mhguxx-relink.ini`, with a comment above each one that
   Switch's surround output; 5.1 plays it on a surround system, Stereo folds it down to two channels; applies on Save),
   `Device` (Default, the default: the system's default device, followed when it changes while the game runs / a
   device's name as the settings menu lists it: always that device, silent while it's unplugged; applies on Save)
+- `[Voice]`: `VoiceChat` (Off / Always / PushToTalk), `TalkKey` (SDL key name, default V), `TalkButton` (controller
+  button, default None), `MicVolume` (0 to 100), `NoiseSuppression` (RNNoise, default On), `VoiceVolume` (0 to 100).
+  Voice chat is available on builds linked with Opus; without it the microphone stays closed.
 - `[Application]`: `ConfirmExit` (ask before the window closes), and the settings menu's `Language` (English /
   Spanish / 中文, Simplified Chinese / 한국어, Korean / 日本語, Japanese / Français, French / Deutsch, German /
   Русский, Russian; a new player gets the system's language when it is one of these,
   else English, and a saved Language always stays. The UI fonts are bundled beside the program: `JetBrainsMapleMono-Regular.ttf`
-  is the primary font (Latin, Chinese/Japanese, Cyrillic, Nerd Font icons and symbols), `mhguxx-relink-cjk.otf` adds Korean and
-  missing glyphs, and `NotoEmoji-Regular.ttf` provides monochrome emoji (colour emoji are not supported); the system fonts
+  is the primary font (Latin, Chinese/Japanese, Cyrillic, Nerd Font icons and symbols), `mhguxx-relink-cjk.otf` is the
+  complete Noto Sans CJK SC fallback font, and `NotoEmoji-Regular.ttf` provides monochrome emoji (colour emoji are not supported); the system fonts
   (Android: Noto Sans CJK) are only fallbacks if a bundled file is missing. A Forge mod can bring its own as romfs
   `nativeNX/forge/fonts/MHGU-CJK.ttf`; Runtime Mods can load their own or the bundled fonts for custom UI with `rm.ui_font*`),
   `ButtonIcons` (Xbox / Switch /
   PlayStation), `Theme` (Hunter, the default / Gold / Blue: the settings menu's colours) and
   `MenuScale` (50 to 200 percent), and `Updates` (Ask / Auto / Off: what `mhguxx-relink-updater` does, see "Staying up
-  to date"). With the mouse, drag the top of the settings menu (its tabs) to move it, and the grip at its bottom right
+  to date"), `UpdateNotice` (default On: a newer release on GitHub noted in game). With the mouse, drag the top of the settings menu (its tabs) to move it, and the grip at its bottom right
   corner to size it; Menu Options > Attach menu puts it back in place.
 
 </details>
@@ -337,6 +357,16 @@ Over LAN or a VLAN, this should work out of the box. You can automatically see o
 The game also comes with my own LDN server preloaded (server software for hosting your own is included in this repo). By default, this lets you see other online players and hubs by using the ingame "Local Wireless" option.
 
 If you only want to play with friends or premade groups, set a matchmaking key in the F1 menu. Everyone who has a matchmaking key set, can only see each other.
+
+### Room types (modded / no mods)
+
+Before creating a hub, choose **Room type** in F1 → Network (or set `RoomType = Auto | NoMods | Modded` under `[Multiplayer]` in `mhguxx-relink.ini`):
+
+- **Auto** (default): marks the hub **Modded** when this game has Forge mods, enabled cheat codes or Runtime Mods loaded; otherwise it is **No mods / assist only**.
+- **No mods / assist only**: for a host whose mods only assist them (UI, information overlays, convenience helpers) and don't change gameplay for other hunters.
+- **Modded**: for gameplay-changing mods, or when other players may need mods too.
+
+The type is fixed when the hub is created and travels with its advertise data: older hub servers relay it unchanged and other new clients read it. F1 → Network → Rooms in the last search lists the hubs from the last search with their host and marked type, in the order the game received them; picking a hub in game also shows its type. **Neither kind is blocked: a player with no mods can freely join a Modded or a no-mods hub**, though custom content in a Modded hub may not appear without the matching mods. The label is the host's declaration (like the mod list) and doesn't replace anti-cheat; `AutokickCheaters` and `AcceptModdedDamage` keep working as before.
 
 See [server/original/README.md](server/original/README.md) if you want to host your own LDN server. If the hub server can't be reached, a notice at the top of the screen will tell you. I try to keep the LDN server up 24/7.
 
@@ -357,6 +387,7 @@ These need a hub server that knows them (the default one does). In the F1 menu, 
 - **Friend requests** (On by default): a request you reject stays rejected until you restart the game, unless you add that player yourself. Turn it off to get no requests at all; your friend code is then not shared in hubs either, and you can still add others by code.
 - **Remove friends**: a friend you remove is kept in a removed list (in `friends.txt`), so their requests don't come back until you add them again yourself, and their game drops you from its list too (with an up-to-date hub server).
 - **Discord**: with Rich Presence on, friends on Discord can use "Join" on your profile while you're in a hub with room left.
+- **Recent players**: `recent-players.txt` in the save folder lists the hunters you met in hubs: the time, their friend code and their name, newest last. It's there to find someone again after they left (or after a crash). Players on an emulator, and those with **Friend requests** off, aren't in it. Don't post the file publicly: it has other people's friend codes.
 - Your friend code and friends list are kept in the save folder (`friends-id.bin`, `friends.txt`), not in `mhguxx-relink.ini`, so sharing your settings never shares them. Keep `friends-id.bin` when you move your saves to keep your friend code.
 
 ### Crossplay with emulators (experimental)
@@ -575,13 +606,15 @@ The build recompiles the game code from your own copy of the game. Nothing in th
      mingw-w64-ucrt-x86_64-clang mingw-w64-ucrt-x86_64-lld mingw-w64-ucrt-x86_64-pkgconf \
      mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-libusb mingw-w64-ucrt-x86_64-shaderc \
      mingw-w64-ucrt-x86_64-nasm mingw-w64-ucrt-x86_64-vulkan-headers mingw-w64-ucrt-x86_64-vulkan-loader \
-     mingw-w64-ucrt-x86_64-vulkan-memory-allocator
+     mingw-w64-ucrt-x86_64-vulkan-memory-allocator \
+     mingw-w64-ucrt-x86_64-opus
    ```
 
    FFmpeg (for the game's movies) isn't installed: the first build downloads its source and builds the small part the
    movies need into the executable (see "FFmpeg" below). SDL3 isn't either: the first build downloads SDL's release
    and builds `SDL3.dll` with libusb, which MSYS2's SDL3 package lacks and the Switch 2 controllers need (`SDL3=system`
-   uses MSYS2's package instead).
+   uses MSYS2's package instead). Opus (voice chat) is optional: when installed, the build links it and voice chat is
+   available; without it voice chat is off.
 
 3. Install [Python](https://www.python.org/) 3.10 or newer for Windows. Then, in a Command Prompt in the repository
    folder, make the tools' virtual environment (the Makefile uses `tools\venv` when it exists):
@@ -739,7 +772,7 @@ Windows checkout, into its own folders so the Windows build is left alone:
 ```bash
 pacman -Syu --needed make git clang lld python cmake vulkan-headers vulkan-icd-loader nasm vulkan-swrast \
     libx11 libxcursor libxext libxfixes libxi libxrandr libxss libxtst wayland wayland-protocols libxkbcommon \
-    libdecor pipewire libpulse alsa-lib systemd-libs dbus libusb rust
+    libdecor pipewire libpulse alsa-lib systemd-libs dbus libusb rust opus
 mkdir -p /usr/local/include/vma && cp /mnt/c/msys64/ucrt64/include/vma/vk_mem_alloc.h /usr/local/include/vma/
 make -j16 B=build-linux O=obj-linux     # in the repository, under /mnt/c/...
 ```

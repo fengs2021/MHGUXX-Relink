@@ -156,6 +156,11 @@ static void act_wheel_step(void) {
 // The camera ignores the right stick below about 39% tilt (any direction: a round dead zone; measured 2026-10-23, 38%
 // still, 40% turning slowly, then faster up to full tilt): the mouse's tilt starts there, so slow movements turn too.
 #define MOUSE_DEADZONE 0.40f
+// Touch camera: a finger drag of the screen's height turns the hunt camera this many mouse counts at
+// [Touch] CameraSpeed = 1 (1150 * 0.08 degrees = about 92 degrees). Follows MHGU-Xth's direct-angle touch camera
+// and CameraSpeed setting (Copyright (c) 2026 XTH, used with the author's permission, MulanPSL-2.0; see
+// THIRD_PARTY_NOTICES).
+#define TOUCH_CAMERA_COUNTS 1150.0f
 static bool mouse_grab;       // the player's choice: clicked in (true) or Esc / focus lost (false)
 static bool mouse_captured;   // relative mode on now (grabbed, and no Forge menu open)
 static bool mouse_no_capture; // relative mode refused (WSLg, some Wayland compositors): clicks are buttons, no mouse look
@@ -168,7 +173,8 @@ static bool mouse_released;   // Esc / focus lost: no automatic capture (MouseCa
 static bool menu_ptr;         // (mouse_update) such a menu (or, in a hunt, a screen it opened) is open, nothing else has the mouse
 static bool menu_ptr_live;    // the mouse is in use there: it was captured when the menu opened with keyboard and mouse the
                               // device last used, or it moved since (a few pixels: not the motion SDL sends as the capture
-                              // is let go or the pointer warped); a controller's press or stick puts it away again
+                              // is let go or the pointer warped); a controller's press or stick puts it away again, unless
+                              // [Mouse] HybridInput is on: then it is in use in every such menu
 static bool menu_ptr_warp;    // put the pointer on the selected row once the capture is off
 static int menu_ptr_hover = MENUPTR_NONE;  // the row the pointer was last over
 static bool menu_ptr_anchored;  // (not live) the pointer was seen at menu_ptr_ax/ay: it is live once it moves away from there
@@ -336,6 +342,33 @@ void host_input_set_mouse_free(bool free) {
 }
 
 bool host_input_mouse_free(void) { return SDL_GetAtomicInt(&mods_free) != 0; }
+
+// Push to talk: its key (the window's key state) or its button on any open controller (TALK_BUTTONS' order)
+bool host_talk_held(void) {
+    int k = config_live_talk_key();
+    if (k > 0 && k < SDL_SCANCODE_COUNT && keys[k]) return true;
+    static const SDL_GamepadButton buttons[] = {SDL_GAMEPAD_BUTTON_INVALID,      SDL_GAMEPAD_BUTTON_MISC1,
+                                                SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1, SDL_GAMEPAD_BUTTON_LEFT_PADDLE1,
+                                                SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2, SDL_GAMEPAD_BUTTON_LEFT_PADDLE2,
+                                                SDL_GAMEPAD_BUTTON_TOUCHPAD,      SDL_GAMEPAD_BUTTON_BACK,
+                                                SDL_GAMEPAD_BUTTON_LEFT_STICK,    SDL_GAMEPAD_BUTTON_RIGHT_STICK};
+    int b = config_talk_button();
+    if (b <= 0 || b >= (int)(sizeof buttons / sizeof *buttons)) return false;
+    for (int i = 0; i < npads; i++)
+        if (pads[i].pad && SDL_GetGamepadButton(pads[i].pad, buttons[b])) return true;
+    return false;
+}
+
+// The controller in use, as the game's button prompts name its buttons: 0 Xbox and others, 1 Nintendo, 2 PlayStation
+int host_pad_layout(void) {
+    if (!pad) return -1;
+    switch (SDL_GetGamepadType(pad)) {
+    case SDL_GAMEPAD_TYPE_PS3: case SDL_GAMEPAD_TYPE_PS4: case SDL_GAMEPAD_TYPE_PS5: return 2;
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO: case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT: case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR: return 1;
+    default: return 0;
+    }
+}
 
 // ---- scripted input
 typedef struct { uint64_t start, len; uint64_t buttons; int stick, x, y; } ScriptStep;
@@ -1631,13 +1664,20 @@ void host_input_event(const SDL_Event *e) {
     }
 #endif
     bool touch = touch_mouse(e), mouse_on = config_live_mouse_input();
+    // ([Mouse] HybridInput: a controller in one hand, the mouse in the other. The stick that walks the hunter must not put
+    // the menu's pointer away, nor a click swap the controller's prompts for the keyboard's: issue #609)
+    bool hybrid = mouse_on && config_live_hybrid_input();
     if (e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
         pad_pressed(e->gbutton.which);
-        if (pad_id_usable(e->gbutton.which)) g_last_dev = 0, menu_ptr_idle();  // (not another window's controller)
-    } else if (e->type == SDL_EVENT_GAMEPAD_AXIS_MOTION && (e->gaxis.value > 16000 || e->gaxis.value < -16000) &&
+        if (pad_id_usable(e->gbutton.which)) {  // (not another window's controller)
+            g_last_dev = 0;
+            if (!hybrid) menu_ptr_idle();
+        }
+    } else if (!hybrid && e->type == SDL_EVENT_GAMEPAD_AXIS_MOTION && (e->gaxis.value > 16000 || e->gaxis.value < -16000) &&
                pad_id_usable(e->gaxis.which))
         menu_ptr_idle();
-    else if ((e->type == SDL_EVENT_KEY_DOWN && !e->key.repeat) || (e->type == SDL_EVENT_MOUSE_BUTTON_DOWN && !touch && mouse_on))
+    else if ((e->type == SDL_EVENT_KEY_DOWN && !e->key.repeat) ||
+             (e->type == SDL_EVENT_MOUSE_BUTTON_DOWN && !touch && mouse_on && !(hybrid && pad)))
         g_last_dev = 1;  // (a tap is no keyboard and mouse: the controller's prompts stay)
     if (e->type == SDL_EVENT_KEY_DOWN || e->type == SDL_EVENT_KEY_UP) {
         if (e->key.scancode < SDL_SCANCODE_COUNT) ui_keys[e->key.scancode] = e->type == SDL_EVENT_KEY_DOWN;
@@ -1806,8 +1846,9 @@ static int32_t clamp_axis(int v) { return v < -32767 ? -32767 : v > 32767 ? 3276
 
 // Capture or release the mouse as wanted, and give its movement to the hunt camera or the right stick.
 void host_input_mouse_status(void) {
-    LOG("[mouse] hunt camera %d, hunt menu %d, captured %d, grab %d, released %d\n", mousecam_active(),
-        input_view_hunt_menu_open(), mouse_captured, mouse_grab, mouse_released);
+    LOG("[mouse] hunt camera %d, hunt menu %d, captured %d, grab %d, released %d, pointer in use %d, cursor shown %d, last device %d\n",
+        mousecam_active(), input_view_hunt_menu_open(), mouse_captured, mouse_grab, mouse_released, menu_ptr && menu_ptr_live,
+        SDL_CursorVisible(), host_input_last_device());
     MenuGeom g;
     float m[4] = {0};
     bool mapped = menuptr_screen_map(m);
@@ -1848,7 +1889,13 @@ static void mouse_update(int *rx, int *ry) {
     if (!mouse_on) mouse_held = 0, mouse_grab = false;
     bool menu = mouse_on && menu_tree && config_live_menu_mouse() && !overlay_menu_open() && !chat_active() && !host_input_mouse_free();
     // (a mouse captured with a controller in use - MouseCapture = Hunt, or a click long ago - is not the one in use)
-    if (menu && !menu_ptr) menu_ptr_idle(), menu_ptr_live = menu_ptr_warp = mouse_captured && host_input_last_device() == 1;
+    // ([Mouse] HybridInput: it is, whatever was pressed last, and the pointer shows in every such menu)
+    if (menu && !menu_ptr) {
+        bool hybrid = config_live_hybrid_input();
+        menu_ptr_idle();
+        menu_ptr_warp = mouse_captured && (hybrid || host_input_last_device() == 1);
+        menu_ptr_live = hybrid || menu_ptr_warp;
+    }
     if (!menu) menu_ptr_idle(), menu_ptr_warp = false;
     menu_ptr = menu;
     bool want = (mouse_grab || auto_cap) && mouse_on && !menu && !overlay_menu_open() && !chat_active() && !host_input_mouse_free();
@@ -2297,6 +2344,7 @@ static void stick_deadzone(int *x, int *y, int percent) {
 void host_input_update(void) {
     if (nscript < 0) script_parse();
     rumble_update();
+    { void motion_update(SDL_Gamepad *); motion_update(pad); }  // (the gyro: runtime/motion.c)
     if (menuptr_take_confirm()) {  // (a menu's row clicked and now selected; held on: A held with it)
         host_input_press("A", 12);
         menu_a_hold = menu_lmb_down;
@@ -2494,6 +2542,7 @@ void host_input_update(void) {
         }
         touch_set_combos(masks, labels);
     }
+    float touch_cam_dx = 0.0f, touch_cam_dy = 0.0f;
     if (touch_controls_active()) {
 #if defined(MHGU_OHOS)
         extern int core_pad_active(void);  // runtime/platform/ohos_gamepad.c
@@ -2501,9 +2550,15 @@ void host_input_update(void) {
 #endif
         const uint64_t before_touch = b;
         const bool item_l = touch_active && host_item_tick(plat_now_ns());  // (a held finger on the bar: the game's L)
-        const unsigned want = touch_input(&b, &lx, &ly, &rx, &ry, input_view_weapon(),
+        const unsigned want = touch_input(&b, &lx, &ly, &rx, &ry, &touch_cam_dx, &touch_cam_dy, input_view_weapon(),
                                           input_view_weapon_drawn(),  // (complete weapon-out state; false in town/menus/Prowler)
                                           touch_active, touch_active && menuptr_smithy_open());
+        // The finger's own movement turns the hunt camera's angles (runtime/hle/mousecam.c), with the touch camera
+        // speed; it never goes through the right stick. Outside a hunt the mousecam's stale check drops it.
+        if (touch_cam_dx != 0.0f || touch_cam_dy != 0.0f) {
+            const float gain = TOUCH_CAMERA_COUNTS * config_live_touch_camera_speed();
+            mousecam_add(touch_cam_dx * gain, touch_cam_dy * gain);
+        }
         if (item_l) b |= B(BTN_L);
         // Touch buttons are the game's own buttons, with no controller or keyboard behind them. actions.c/input_view.c
         // rewrite every managed button from its physical sources (act_sw_sources) and would clear these raw bits; mark
@@ -2535,7 +2590,8 @@ void host_input_update(void) {
     if (rstick_lock) b &= ~B(BTN_RSTICK);
     {
         const int64_t look_x = (int64_t)rx - art_rx, look_y = (int64_t)ry - art_ry;
-        const bool cam_input = mouse_moved || look_x * look_x + look_y * look_y > 12000LL * 12000;
+        const bool cam_input = mouse_moved || touch_cam_dx != 0.0f || touch_cam_dy != 0.0f ||
+                               look_x * look_x + look_y * look_y > 12000LL * 12000;
         const bool lock_ok = config_live_lock_on() && presence_in_quest() && !overlay_menu_open() &&
                              !input_view_hunt_menu_open() && !touch_edit_active() && !typing && !chat_active();
         touch_set_lock_available(lock_ok && touch_controls_active());

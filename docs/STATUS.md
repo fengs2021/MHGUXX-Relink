@@ -164,6 +164,18 @@ alpha test / alpha-to-coverage, primitive restart, vertex buffer size, mip data,
 - Debug aids: F10 / "dump [n]" (all passes of n frames, depth-only passes as grey + raw float32), run-debug.bat,
   MHGU_DUMP_VERBOSE=1 (targets, pipeline state, sampler, 16 floats of the first fragment uniform buffers per pass),
   MHGU_CB_WATCH=<fs addr>, MHGU_SAMPLER_LOG=1, MHGU_TEX_LOD=n, MHGU_CLEAR_DRAW=1 / F9 (clears as draws).
+  F10 also logs, without any switch, how the characters should look and what was drawn (2026-12-30, issues #569 dark
+  hunters / Palicos and #619 dyes, hair and fur white, neither reproduced here): runtime/hle/chardump.c the hunters' chosen
+  colours and our hunter's three lights, exec.c dump_character each lit draw's colour and lights ("[dump] char"). Read it so:
+  the dye in "hunter" but "colour 1.000 1.000 1.000" on its draws = the game wrote white; "SENT OTHER" = the GPU got
+  something else than the game wrote (ours); "NOT LINKED" = the lights lost the area's settings and stay as they were. Plain
+  parts are 1 1 1 too, so compare with a dump from an area that looks right.
+  #569's answer (a player's F10 log, 2026-12-30): "NOT LINKED" in area 1 with the camp's 0.30 / 0.15 lights. The game links
+  the hunter's lights to the new area's settings once per area change; when those aren't there yet they keep the last area's.
+  runtime/hle/charlight.c links them as soon as they are ("[charlight]" in the log when the game's own link failed).
+  Cause: the Instant Area Transitions mod (1.22.0) runs the area change's states 2 - 10 (0x89fb68) in one frame, and the new
+  settings are only made between frames; reproduced with it, fine without. MHGU_CHARLIGHT_MISS=1 fakes it. #619 (white dyes) is
+  something else: set once, not touched by an area change.
 
 ## Fixed (2026-10-20): holes in dynamic shadows (pending the user's in-game check)
 
@@ -1328,6 +1340,12 @@ Autokick (2026-12-09, [Multiplayer] AutokickCheaters, default Off, Network tab; 
 
 Autokick in the Create Hub window (2026-12-10, runtime/hle/hubak.c). AutokickCheaters is also the last row of the game's own Create Hub window, page 1, under Passcode (and of the Hub's Hub Settings, the same window): "Autokick Cheaters  On / Off", A turns it on or off and saves mhguxx-relink.ini at once, so the settings menu shows the same value (config_store.c now locks its saved copy and one save at a time, since this saves from the game's thread). Nothing about the hub changes. The window's layout (eng\GUI\04_lobby\common\mtgP_set.gui in village/common_<lang>.arc, the same in all 7 languages) gets two more instances as rGUI's fixup (0xd7f988) is about to read it: copies of Passcode's label and a value, 36 units lower, each with params and a root sequence entry of its own (without one an instance is never placed nor drawn); the header's section offsets are moved, everything inside the sections being indices or section-relative. A layout without the expected instances (a mod's) is left alone, with a log line. While the row shows, the window is a row taller (Anm_window SclY + 1.8), the Create Hub button a row lower, and the window's own hidden tenth line (Pol_line09) is the line under Passcode; page 2 and the search windows, which share those instances, get them back. The cursor (a grid cursor, 10 cells: the rows and the button) has 11 during each of its updates (0x7530b8 from 0x7e2e74), so Up / Down, the wrap and the mouse go through the row the game's way; the mouse geometry for that call is now built in with 11 rows (menuptr.c). On the row the game's cell is Passcode's, with the highlight (0x77033c) and help line (0x85e5bc, CommonMsg 14 "%s") ours, and A is taken out of the pad's menu words in sFestaPad::update (0x5ddf1c) until let go, because the menu's controller reads it before the window's update. Tested (scratch-akmenu: run.sh / tohub.sh, testsave/save_0, also with the user's mods): keys, wrap, page 1 / 2 back and forth, toggling (ini written, the value shown), On at start, mouse hover and click, Hub Settings in a hosted hub, Create Hub after it. Not tested: the touch screen mode (+0x59 0: the row is shown but the game's touch buttons don't know it), the online search window (state 5), Korean and Chinese texts in game (Chinese falls back to English unless the game itself is in Chinese).
 
+Kick Player in a hunt (2026-12-30, runtime/hle/questkick.c, ldn.c ldn_kick). The game can only kick in the Hub (Hub Settings, Kick Players). The host of the hub now has a row "Kick Player" in the hunt's own Start Menu, page 2 under Options (that page had one row free; Abandon Quest stays the last), whoever posted the quest. It opens a list of the other hunters in this quest, each with their weapon's icon in their colour of the hunter list (<COL ...><ICON GreatSword></COL>, tags the game's texts have; colour from the hunter's vtable +0x1a0 and the table at *0x1a3f1c4; no icon for a Prowler or a mod's weapon type: the name is coloured), then the game's Yes / No window, No first. Yes ends as an autokick does: a notice, the link cut 1.5 s later, 5 minutes of refusals. The notice is a kind of its own (0xEB kind 3) and the refusal has a fourth word (1: by hand), so the player reads "kicked", not "autokicked for cheating"; a build that doesn't know them shows no notice, and "autokicked" at the refusal. The row is only there while this game hosts the hub and somebody else is in the quest with it (sNetwork +0xa90 = 3); it comes and goes with the menu open, the cursor staying on its item. The header of questkick.c has the menu's layout: 13 rows made room for a 14th in the constructor, the game's two last rows moved one down after each fill and their numbers put back while they run.
+
+Kick Player, who is who (ldn_kick_target): the station that says it has the slot (AK_MEMBER), as an autokick. If none does (an older build; any player in a crossplay hub), only when it is the one station without a slot AND that hunter the one player in the hub nobody claims: a hunter who has just left stays in the list for some seconds, and somebody else must not go in their place. Otherwise the player is greyed out, with a help line that says why: in a crossplay hub that is always so with two or more others. The station chosen is looked at again at Yes.
+
+Kick Player, tested in game (hidden games on one PC, scratch-kick): three hunters, the poster kicked by the hub's host: gone from the host's quest after 2 s, the list row after ~15 s, the other two killed both monsters and the quest was complete; the kicked game goes on alone in its copy of the quest, as after any lost connection, and joining again was refused ("again in 3 minutes"). No goes back to the list; Abandon Quest and End via Subquest are still themselves; a joiner's menu has no such row. The mouse alone (row, name, Yes) with the Definitive Edition 3.x mod on; a Ryujinx LDN hub: greyed out with two others, kicked with one; Spanish texts; weapon types by poking the host's copies. Not tested: a real Ryujinx player, a relayed internet join, kicking a player who is still loading in (late join), a real Prowler, an older build as the kicked one, Linux and Android at run time.
+
 Save mounts: RenameFile of a file created since the last commit (2026-11-30, services/fs.c journal_rename). A new file's content lives in <path>.mhgu-tmp until the commit, so RenameFile's plain rename() found no file: Frontier Style's mhgu-sdk.nro writes mhgu-sdk-<slot>.tmp, renames it to .json and commits, and logged `rename "savedata:/mhgu-sdk-0.tmp" rc=0x00000202` (its style choice never reached the .json, so it was lost at the next start). Now RenameFile on a save mount moves the source's content (the uncommitted one, else a copy of the file) to the destination's pending content and drops the source, both at the commit; FS_PATH_NOT_FOUND / FS_PATH_EXISTS as nn::fs. Directory renames and other mounts as before. Not yet seen working with the plugin: a save in which its data changed (only an unchanged save ran since).
 
 Part breaks while a monster is down (2026-11-16, runtime/net/partsync.c; fixed 2026-11-17 after a report that it did nothing): the 0.17.6 version never applied anything on a client, for two reasons. 0x297ddc is only reached for a monster the game runs (the monster update branches off before 0x2a5900 -> 0x297ddc on a client), so packs waited there forever; and the vtable check used the heap range, but vtables are in main (0x019f1d44), so slot 0x428 would not have been called anyway. Now the client applies packs from an outer hook on the collision update 0x36b15c (every game, every update; dummy.c's hook sits behind it), finding the monster by id in sEnemy +0x1c. Tested (two instances, testsave/lagcomp_test rig, Glavenus held by MHGU_DUMMY, so one long action like a down; MHGU_LOG_PARTSYNC=1; the host's part 0 break count poked 0 -> 1): host "sent", client "received" then "applied, breaks now 1" within 3 s, and the client's party list showed the break icons at once. Before the fix the same run logged "received" and nothing more. Not tested: a real break by hits during a KO / trap / topple, the broken mesh itself (the head was off camera), a sever, 3-4 players. Original notes: Reported: in multiplayer a part broken while the monster is downed or staggered breaks at once on the host and only once the monster stands up on the clients. The original game does this: a client learns the parts only from netEmAction (dmPack[8] = break count << 12 | flinch HP & 0xfff, spPack[2] the same for the severs of the first two parts whose dtbase entry (monster +0x75ec, +0x68, 10 bytes each) has sever HP at +6), which the game running the monster sends from its set-action function 0x276154 (0x2765f8, through the type switch 0x2cafe8: type 1 = slot 0x42c 0x2cb330, packing at 0x2cb8a8) when an action starts. A break of a standing monster comes with a flinch (a new action); a down is one long action. The client's receive 0x2cc154 hands the packs to vtable slot 0x428 (0x2cb22c: the game's break 0x299d64 / 0x299f98 until each count, 0x29d428, is the received one; it stores the HPs) and then sets the action again (0x276154), so resending netEmAction would restart the knockdown. Fix: an outer hook on 0x297ddc (every game calls it for every large monster each update; hitsync.c's hook sits behind it): after it, the game that runs the monster (+0x7420) compares the 8 break counts (status block +0x3bc, 12-byte records) with the last update's and, when one went up, sends the packs as netEmAction would (F_AUX, magic 0xE8); before it, a game that doesn't run the monster takes a waiting pack with more breaks than it shows and calls slot 0x428 with it (dropped if +0x7424 names another slot as the owner). The next netEmAction then finds the counts there and breaks nothing twice. Older builds drop the message; off in crossplay (F_AUX). MHGU_NO_PARTSYNC=1: the original; MHGU_LOG_PARTSYNC=1 logs sends and applies. To test: two instances, a hunt, break a part while the monster is down (KO, trip, trap, mount topple) and watch the client; also a part break reward, a tail cut while down (the severs travel as in netEmAction, the cut itself is not part of this), the monster dying while down.
@@ -1899,6 +1917,13 @@ without L. itembar.c hooks it too; a Palico is told apart by that vtable slot. T
 quest 101 (uOtomo found with control `find ec159501`, vtable 0x19515ec; `peek` +0x3334): `wheel` -1 / 1 move the slot one each
 way, HUD name and count following, 0 <-> 7 wraps (slot 8 empty in that save), 9 notches at once = 4 (MAX_WAITING). Hunter save (bow)
 retested the same way: the bar still turns. Not tested: a Prowler in multiplayer.
+
+The item's icon above the hunter (2026-12-30, #621): with L it floats there while the bar is open; a notch left it out. It is
+one of the balloons that also show "gather" and the like: 0x500424 picks one into +0x32b8 / +0x32b4 (7 = the item) and asks
+0x4a3018 itself (return address 0x500644), so that call is told the bar is open too, for the player who turned it. The rest
+only draws it (0x80ebc0), except 0x5011b8, which ends the ballista's camera after stepping off one, as with L. Checked in
+quest 101 at 30, 120 and 240 fps: +0x32b4 is 7 from the notch until 0.5 s after the last one, icon and count in the picture,
+none for "(No Item)" (as with L). A Prowler without moves gets the 7 as well, but has nothing to draw: not seen with moves.
 
 ## BC textures without GPU support (2026-10-31, branch feat/android-build)
 
@@ -3081,3 +3106,320 @@ quest 11401 and back): before, 15360 in use, a black Pub and broken hunters (wit
 16791 in use, everything there, the same with eight of the functions interpreted. Without mods and without files kept: the same
 counts as before.
 ```
+
+## 上游同步 2026-12-29：Late join（#622）、crossplay 模拟器与 Autokick 修复（upstream c98e6d55 → b1663a78）
+
+- 合并 `upstream/master`（`morerokk/MHGURecomp`）提交 `f45dd1b3`（房主出发后可加入任务）、`0bb04241`（跨平台模拟器玩家）、`6f232515`（合并 PR #622）、`30245baa`（加载中新人不失败、HP 与猫车数同步）、`c98e6d55`（Autokick 修复）、`b1663a78`（hunt-a-thon 后续怪物与任务进度修正；任务开始时上游为 c98e6d55，fetch 时已前进到 b1663a78，一并合入）。备份分支 `backup/pre-upstream-2026-12-29`。
+- 新增 `runtime/hle/latejoin.c`，并接入 `main.c`、`input.c`、`net/ldn.c`、`net/vsock.c`、`net/net.h`、`hle/hpscale.c`、`hle/hubak.c`（`game_text_language`）、`mods.h`；`[Multiplayer] LateJoin` 默认 On，Quest Board 显示 "Late Join: Open / Closed"，跨平台大厅通过 UDP 47319 与模拟器 Late Join Forge 插件互通（F_AUX 0xED 在普通大厅；`aux_slot` 加入 0xED）。
+- 冲突处理：
+  - `runtime/net/hitsync.c`：合入上游 Autokick 修复（Hub 中同一未知武器/风格需持续 10 s 才踢，2 s 加载间隔重新计时；任务未进入 hunt（sQuest +0x50 = 2）不踢，进任务前不因读到的单次异常踢人；新任务前丢弃上次任务挂起的 action），保留 fork 的 `AcceptModdedDamage`（`reports()` 跳过 distrust 过滤、`distrust` 日志说明保留，仍对 class/style/moves 触发 autokick）。
+  - `runtime/config.c/.h`、`runtime/config_store.c`：在 fork 扩展的设置结构/defaults/DEFAULT_INI/`g_settings`/live publish/`config_live_*` 中加入 `late_join` / `LateJoin`；保留 fork 的 `allow_live_join`、`accept_modded_damage` 字段与逻辑。
+  - `runtime/settings_panel.cpp`：`equal()`、`reset_section()` 加入 `late_join`，Hub 页新增 "Join departed quests (experimental)" 行（帮助由 DEFAULT_INI 注释提供），保留 "Accept modded damage" 行与 `AllowLiveJoin` 行。
+  - `runtime/settings_locale.h` 与 `settings_locale_{ja,fr,de,ru}.h`：保留 fork 既有文案与 `AllowLiveJoin` 等翻译，加入上游 4 条 Late join 文案（含 "Late Join: Open/Closed"）；上游仅补了 zh/ko/es 部分，fork 侧补齐 es 的长帮助与 ja/fr/de/ru 全部 4 条，保持各表 key 顺序与 es 完全一致（`tests/test_settings_locale.py` 要求）。
+  - `README.md` / `README.en.md` / 各语言 README：保留 fork 重写后的结构与全部既有内容，新增 Late join 功能行（含跨平台模拟器 Late Join 插件说明）；中文/英文的 `[Multiplayer]` 设置列表补 `LateJoin`（英文同时补回 `AllowLiveJoin`）。
+- 上游新增 STATUS 段落（原文如下）：
+
+```
+## Late join: a quest joined after its host departed (2026-12-28)
+
+runtime/hle/latejoin.c (its header has the design), `[Multiplayer] LateJoin` (default On), the settings' Hub page. Every
+game says once a second which slot it plays and that it can do this (F_AUX 0xED: slot, version, and from the quest's host:
+open, quest, places, seconds since the departure). The host's quest is open while the hunt is on (sQuest +0x50 = 2) and
+every hunter in it has said so; only then do the hub's games put its record back to "recruiting". Otherwise it stays closed
+as in the original game, also for a hunter whose own game has the setting off. The Quest Board's ribbon says "Late Join:
+Open" or "Late Join: Closed" instead of "In Progress" (0x81171c draws the rows, texts 1/0x23 and 1/0x24).
+
+Checked with three instances on one PC: the host alone, then two latecomers at once and one after the other; an early and a
+late joiner; leaving and coming back; a player who enters the hub only after the departure; two quests in a row; the quest's
+end and rewards; the same monster HP, rows, positions and list colours in all games; a hit of the latecomer counts
+everywhere; Palicos (with two hunters each brings one, with a third they leave); an early joiner without it (closed, opens
+when that one leaves); a hub member without it (sees "In Progress", is refused); everybody departing together (unchanged).
+
+Two traps in the game's own code. Somebody signed up but not at the gate yet lost the place when another latecomer was let
+in: the start goes out again and event 11 drops the sign-up. The board builds its rows from the first record of a quest, so
+an early joiner in a lower slot than the host hid the open quest (0x3e1c04).
+
+The same file also runs as a Forge plugin for emulators (github.com/Huss3A/MHGU-LateJoin); that one was played with four
+players and with Prowlers (host, early joiner, latecomer). After joining, a monster can stand in the wrong place until its
+next action. Untested: four players with this build itself, real internet latency.
+
+Crossplay hubs (2026-12-29): F_AUX doesn't reach the emulators, so there the same 16 bytes go out as UDP broadcasts on port
+47319 inside the hub's network, which is what the plugin sends and hears. A slot belongs to the first address that speaks for
+it. An emulator without the plugin says nothing, so a quest with it in stays closed. Checked with two instances and a Ryujinx
+1.4.0 with plugin 1.0.0 in one hub, over this port's own Ryujinx server: the Ryujinx hunter late into our quest, then one of
+ours into that same quest; one of ours into the Ryujinx hunter's quest; Ryujinx without the plugin as early joiner (closed).
+HP, hunters and rows agreed in all games. Untested: suyu-style rooms, several emulators, crossplay over the internet.
+
+Fixed after the merge (2026-12-29), all found with 2-3 instances:
+- "Quest Failed" for everybody with 49 minutes left. Every 61 s the games tell each other their quest clock (0x5a57e0, asked
+  from 0x5a56b4) and go on from the lowest of all present. A newcomer still loading counts as present and said 0: about 5 s of
+  every 61 here, more with slower loads. Now it answers once its hunt is on (sQuest +0x50 = 2), and the games in the quest
+  take a 0 from a newcomer (one without this, the plugin 1.0.0) as their own clock.
+- [Monster HP] by the number of hunters: the newcomer's game counted itself too (host 1634, newcomer 6536 max HP with x0.5 /
+  x2). Once somebody came late every game goes by the hunters the quest started with, part HP and later monsters included.
+- The faints before the join were not told: reward sQuest +0xc0 (0: failed), +0x166a their number, +0x166b per slot, +0x5d the
+  free one (food skill) used up; counted in 0x5a9934.
+- A hunt-a-thon's second monster never came to a newcomer who joined during it: nothing to see or hit there for the rest of
+  the quest. The next monster comes by waves (sQuest +0x1560 wave, +0x1561 how many of it came, +0x1562 who is to come; its
+  network id is 10 x wave + place) once all of the last one are gone, and then through a handshake of all games (+0x155e;
+  5 waits for its place, which the leader tells once: +0x15e4, cleared when the monster is loaded). Now the newcomer's game
+  gets the host's wave (3 s after its own quest began) and asks for the place again (Ask, 4 bytes) when it waits for it.
+- Objective progress ("slay 20" with 8 slain showed 20 left): sQuest +0xec, three of 12 bytes. Only for show: a game takes
+  another's count only when it is lower (0x5a823c), and the quest's end comes from the host for everybody.
+- With SyncSmallMonsters the small monsters pushed the large ones' last actions out of the 8 that a newcomer is told.
+The faints, hunters, waves and objectives come from the quest's host, once a second: a second 0xED message (QuestInfo; games
+and plugins that only know the 16-byte Hello drop both new ones by their size). An emulator newcomer needs a plugin made from this file to get them.
+Rig: C:\MHGURecompile\scratch-pr622-rig (lj.py; s7.py times a join on the clock, v1.py all three).
+```
+
+```
+Autokick: honest hunters sent away after a hunt (2026-12-29, a player's report without a log: "very rarely", back in the Hub, reason unknown). The Hub's look at a copy's weapon class and style acted on a single reading. Back from a quest the game makes the Hub's copies from the records it kept (sPlayer +0x1b5c + slot * 0x560; at 0x474ae0, for every slot with a player in the Hub and a record marked valid), and data from the hunters' own games can replace a record and make the copy again a moment later. Measured with class 5 written into the host's kept record: a copy with class 5, 1 ms later another with the right class 7, and the first one was enough for a kick. How a wrong value gets into a kept record on its own wasn't found: normally a player leaving clears it (0x4776d4), and a returning joiner's data also arrives while the host is still at the rewards. A two-game return without the poke read right throughout (sampled about every 50 us), and no weapon's original code was found to start an action its switch has no case for (constants only, not table-driven ones). Now the same unknown class or style on the same copy must hold for 10 s in the Hub (TOWN_NS; a gap of 2 s, i.e. a loading screen, starts anew), and in a quest nobody is sent away unless the hunt is on (sQuest +0x50 = 2: not in the countdown after it, at the rewards or while loading). A pending action from the last quest is also dropped before it can count in the next. The lag compensation's own distrust is unchanged. Tested with two instances (scratch-akfix: t.py, ret.py): class 5 in the host's Hub record for 5 s, then put right: the build before kicked at once, this one doesn't; for good: sent away after 10.4 s, with its notice; two unknown actions (0010:300) in the hunt: still kicked on the second; the same two after "Quest Complete": not kicked.
+
+Autokick: two mods that send nothing unknown (2026-12-30, hitsync.c autokick_action / pl_pos; on top of the entries above, only with AutokickCheaters on, only a kick: the hunter's hit reports stay in use). (1) Walking while drinking ("Rise" potion mod, rise_mobile_medicine.nro): no new action. It keeps the game's own 0001:085 (taking the item out, 0.6 s with the mod, 1.4 s without) and 0001:087 (drinking), moves and turns the hunter during them and lets it roll out (087 -> 0001:006), so the host gets ordinary position messages (netPlPositionQuest, apply 0x3ffff4: +0x10 position, +0x20 heading) for a copy that is drinking. In the original a drink has no command table and takes no input: over all stick directions and a mashed roll the hunter moved 0 and turned 0.0 degrees. A monster's body put onto a drinking hunter does move it (up to 63 units measured) but turns it 0.0 degrees, and another hunter running into it does nothing. Checked further on the user's doubt (2026-12-30, the honest joiner drinking over and over with the stick held and turning, MHGU_LDN_LAG 150-200 and MHGU_LDN_LOSS 10-15): some 200 drinks, a monster attacking and pushing (up to 161 units), Speed Eating (skill 0xe3: the drink takes 2.1 s, not 3.5): 0.0 degrees in all of them, on the joiner's own game too; a hit ends the drink with an action of its own (group 0040), which reached the host before any position after it. The first rule (turned 25 degrees and moved 30 from the start, for 0.4 s) stood on the turn alone, since pushes move further than that; now the hunter must walk: a drink counts at three steps (4-60 units from one position message to the next; the mod's are 14-22) the way the hunter faces, within 45 degrees, while it faces 25 degrees or more away from where the drink began, during 0001:087 (here too), up to 1.4 s after its start. Honest drinks had none, the mod's mostly 3-7 in that time. The limit is below the fastest honest drink (the user's point): a Guild hunter in SP State (player +0x2844 bit 0x4000, latched per action at +0x2b20) has both halves cut short at a set frame, 2.58 s with the second half as 0001:312 instead of 087; that stacks with Speed Eating: 1.53 s. Two such drinks in a quest are a kick. Not Prowlers. MHGU_LOG_TRUST=1 logs each position of a drink ("[drink]"). Someone who only ever walks straight ahead while drinking isn't caught. (2) Changing the style in a hunt (Flex Style, style_swap_mid_hunt.nro): it writes the style byte of the hunter's own record (+0x13c4 -> +0x4d9) in its own game and loads that style's archives; nothing is sent, the host keeps the old style and gets the new one's moves. w<class>_m<style>.arc / com_m<style>.arc hold one file per command, named after the action it starts (plcmd_com_0x0001_166a), so the host knows which styles can start an action. Eight actions no code starts and every weapon's archives give to one style only are used: Aerial 166 169 (the hop), Adept 171-173 (its evade), Valor 276-278 (the sheathe stance); three of a style that isn't the hunter's in a quest are a kick. Alchemy has such actions too, but the code (0x4ce51c and others) starts some by itself; it is told by the barrel instead: taking it out is 0001:270 (then 272, the shake), in no style's archives, started only by using item 246, the Alchemy Barrel (the item switch at 0x4f8190). Guild and Striker have nothing of their own: a change to those two doesn't show. Checked in the game: a real Adept dodge through a monster's attack is 0001:171, then its run 0001:174; Hunter Arts are groups of their own, Absolute Evasion 4000:001, Absolute Readiness 4000:002 (arts 1 and 2; art ids at record +0x240, entry id x 4 of hunterArtsData_eng). A hunter whose class doesn't read its style from the record (vtable +0x168 other than 0x468818) isn't judged. The host has the mod too (user decision: then it's friends on the same mods): not counted when a plugin here hooks 0x4fafc4 (what the potion mod hooks), when the style menu's row map has a seventh row (u32 at 0x182c5b8 no longer 0x000e0013: Flex Style patches it as it loads, whether Flex is chosen or not), or when this game's own hunter has done it, whatever other mods the player runs; and not kicked when every mod and cheat code in that player's mod list (link version 5) is on here too (ldn.c only_our_mods).
+```
+
+## 上游同步 2026-12-30：Late join 交付与补给箱（upstream c3411779 → 5ac30f67）
+
+- 合并 `upstream/master`（`morerokk/MHGURecomp`）提交 `c3411779`（Late join: deliveries carry over to a newcomer）与 `5ac30f67`（Late join: the supply box shows what is already taken），均属 PR #622；仅改 `runtime/hle/latejoin.c`、`docs/STATUS.md`。备份分支 `backup/pre-upstream-2026-12-30`。
+- `runtime/hle/latejoin.c` 自动合并，无冲突，且与上游 `upstream/master` 逐字节一致：新增 128 字节 `BoxInfo`（4 槽位 × 7 `{item, count}` 交付盒 + 补给箱已取/已到状态），由任务宿主在 `say_quest` 随 QuestInfo 每秒广播（F_AUX 0xED，跨平台走 UDP 47319）；新人加入后 `hear_box` 把交付计数经 `FN_DELIVERED`（0x5b4600）写入交付盒、把已取补给并入 `SQ_SUPPLIES` +0xb8、对已到的后续补给调用 `FN_ARRIVED`（0x5b0028）。
+- 冲突仅 `docs/STATUS.md`（上游为 CRLF、本 fork 为 LF，整文件冲突）：保留本 fork 完整 STATUS 与既有 2026-12-29 同步段落，不改写旧引用；上游将以下两条追加到其 `Fixed after the merge (2026-12-29)` 列表，原文记录于此：
+
+```
+- Deliveries ("Find the Ferns", Village 101): what is left is counted from the delivery box (sQuest +0x1778, +4 seven {item,
+  count} per slot; 0x5b40a4), and a player's delivery goes out as that player's own count so far (0x5b4600 puts it in the box).
+  A newcomer's box was empty, and in a slot somebody had left, or its own from before, its first delivery took that slot's
+  count back to 1 in every game: 6 of 8 became 4, and eight ferns no longer finished the quest. The host now sends the box
+  too (BoxInfo).
+- The supply box is one for all in the game: a player asks for a place (0x4160bc kind 0), the leading game grants it once and
+  sends everybody all places taken (sQuest +0x1a54 +0xb8, a bit each) and there (+0xc0); later supplies (the subquest's row,
+  +0xd0 / +0xda: came) are announced (0x5b0028). A newcomer saw what was already taken until somebody next took something
+  (asking for it gave nothing). BoxInfo has the taken places and what came, too.
+```
+
+## 上游同步 2026-12-30（第二批：Late join 结束 / 任务数据按需发送）
+
+- 合并 `upstream/master`（`morerokk/MHGURecomp`）提交 `5429a12f`（Late join: a quest that ends while somebody is loading in ends for them too）与 `c89ac485`（Late join: the quest's data goes out only when somebody needs it），均属 PR #622；仅改 `runtime/hle/latejoin.c`、`docs/STATUS.md`。备份分支 `backup/pre-upstream-2026-12-30b`。
+- `runtime/hle/latejoin.c` 自动合并，无冲突，且与上游 `upstream/master` 逐字节一致（`git diff --exit-code upstream/master HEAD -- runtime/hle/latejoin.c` 通过）：新增 60 字节 `EndInfo`（任务结束记录 `sQuest 0x5a9490`，52 字节：时钟、三个目标、+0x28 状态、+0x2a 最终标志），加载中的新人保存听到的结束记录，任务内其他游戏继续转发，新人进入 hunt 1.5 s 后据此结束自己的任务（胜利进奖励、失败回 Hub，即使其他人都已离开）；`QuestInfo` 48 字节与 `BoxInfo` 128 字节仅在需要时发送（新人候场/加载及之后 10 s 内每秒、有迟到者时数据变化时、收到 `Ask` 0xff 请求时；无迟到者时只发 `Hello`）；宿主离开无需处理，任务按原版继续，其他游戏数秒后接管怪物，迟到者单独也能完成，此后不再允许加入。
+- 冲突仅 `docs/STATUS.md`（上游 CRLF、本 fork LF，整文件冲突）：保留本 fork 完整 STATUS 与既有 2026-12-29 / 2026-12-30 同步段落，不改写旧引用；上游本次在其 `Fixed after the merge (2026-12-29)` 列表中新增一条（任务在加载中结束），并把旧的 `The faints, hunters, waves and objectives come from the quest's host, once a second ...` 段替换为宿主离开与按需发送的说明，原文记录于此：
+
+```
+- A quest that ended (won or lost) while a newcomer loaded left them alone in a new one: their game had heard its end, then set
+  the quest up. The end is one record (sQuest 0x5a9490: clock, objectives, +0x28 state, +0x2a 1 = final). The newcomer's
+  game keeps the one it hears while loading, and every game in the quest passes it on meanwhile (EndInfo, 60 bytes); 1.5 s
+  into its hunt it ends its own quest with it, also when everybody else has gone: rewards after a win, the Hub after a loss.
+  Which quest it is and the hunters it started with are noted when it is let in: the host can be gone before its setup.
+- With SyncSmallMonsters the small monsters pushed the large ones' last actions out of the 8 that a newcomer is told.
+The quest's host leaving (abandon, or its game closed) needs nothing: the quest goes on for the others as in the original game,
+another game runs the monsters after a few seconds, and it can be finished, by a late joiner alone too. Nobody can join late
+any more then.
+The faints, hunters, waves, objectives and boxes come from the quest's host (QuestInfo 48 bytes, BoxInfo 128; games and
+plugins that only know the 16-byte Hello drop them by their size), and only when somebody needs them: once a second while a
+newcomer stands by at the gate or loads and for 10 s after, when they change while somebody who came late is in the quest,
+and when one of those finds its quest isn't as last said and asks (Ask 0xff). Nobody joins late: nothing but the Hello, once
+a second as the lag compensation's. An emulator newcomer needs a plugin made from this file to get them.
+```
+
+## 上游同步 2026-12-30（第三批：旧合并归档清理 / 道具栏滚轮）
+
+- 合并 `upstream/master`（`morerokk/MHGURecomp`）提交 `834b001e`（Mods: old merged archives are removed, and the game's own files' stamps don't count）、`1839fbc6`（Item bar: the wheel plays the game's sound and opens the bar for a moment，#621）与 `f60c7d69`（Item bar: after a wheel notch it stays open for half a second，#621）；备份分支 `backup/pre-upstream-2026-12-30c`。
+- `runtime/hle/itembar.c` 有冲突：本 fork 的触控/0.6 s 等待改动与上游 HUD 道具栏 peek/音效（`PEEK_NS` 500 ms、`TURN_NS`、`MHGU_ITEMBAR_LOG`、`bar_open`/`ui_sound`/`hud_hunter`/`hud_prowler` hooks）合并；`turn()` 在提交后记录 `g_peek_bar`/`g_peek_ns`/`g_turn_ns` 并在锁内解锁，保留本 fork 的 touch/steps 逻辑与上游全部 HUD 行为。
+- `tests/test_settings_panel.cpp` 有冲突：保留本 fork 的触控/运行模组测试改动，并加入上游为 `arcmerge.c` 增加的 `plat_list_dir`/`plat_use_begin`/`plat_use_share` 桩（include `platform.h`）。
+- 其余自动合并：`runtime/arcmerge.c/.h`、`runtime/platform.h`、`runtime/platform/linux.c`、`runtime/platform/windows.c`、`runtime/romfs.c`（旧合并归档清理、游戏自身文件时间戳不计入变更）与道具栏滚轮。
+
+## 上游同步 2026-12-30（第四批：Forge 上限/live reload/HybridInput/Sheathe+run 等）
+
+- 合并 `upstream/master`（`morerokk/MHGURecomp`）自 merge-base `2b59a10b` 起的 13 个提交（8 个直接提交 + 5 个 PR 合并；upstream tip `3fbab58f`，合并前本 fork master `55635296`；备份分支 `backup/pre-upstream-2026-12-30e`）：`bfd029a1`/`8ded602d`（PR #613：Forge 模块/插件上限 128→512，region 1024→2048）、`8c6f5ead`（PR #613 收尾：上限最终定为 256 插件；`ABlock.mod` 从 `uint8_t` 改为 `uint16_t`，修正第 256 号以后插件 malloc 统计记到别人头上的问题；重载复用模块槽时不再重复添加 region）、`e946c84c`/`98a03a82`（PR #623：离线开发用 live mod reload）、`f39387e6`（PR #623 后续：`forge_patch_create` 从第 257 个补丁起失效的修复，hooks/patches/sockets/ImGui context hooks 列表满只让该插件需重启、不再拒绝调用；Cheats 页跟随重读；中文/韩文/西班牙文文案；去掉从未调用的 `forge_onReload`）、`fd62ebcd`/`1b6152a3`（PR #624：不按硬编码模组名，改为按导出符号后缀 `*_on_register` 检测注册回调）、`da038476`（STATUS：导出 `*_on_register` 的插件变更需重启）、`3fbab58f`（Forge 菜单 Loaded Plugins 经 `MAX_PLUGINS` 列出全部插件，不再只列前 16 个；`MAX_PLUGINS` 从 `forge.c` 移到 `forge.h`）、`6f9f52a6`（#606：`SheatheRun` 收刀并奔跑；勇气风格按住期间维持收刀架势，不按任何按钮，靠逻辑键 `0x56` 等实现；动作表 64→128 位 `ActMask`/`ACT_BIT`）、`968e5ba4`/`4f60faa7`（#609：`[Mouse] HybridInput` 鼠标与手柄同时使用；设置项文案定为 "Allow mouse when using controller"）。
+- 上限对账：**保留本 fork 的 1024 模块 / 1022 插件 / 4096 region，不采用上游的 256 / 525 / 2048**。
+  - `runtime/forge.h`：`MAX_PLUGINS` 按上游移到此处（overlay 的 Loaded Plugins 列表与 scoped companion 数组使用），取值保留 fork 的 **1022**（不是 256）。`runtime/rt.h` 保留 `#define MAX_MODULES 1024`，按上游新增 `#include "forge.h"`，并加 `#if MAX_PLUGINS + 2 != MAX_MODULES` / `#error` 编译期校验。
+  - `runtime/kernel.c`：保留 `MAX_REGIONS 4096` 与既有 `_Static_assert(MAX_REGIONS >= 3 * MAX_MODULES + 128)`，另加 `_Static_assert(MAX_REGIONS >= 4096)`。上游 2048 是按 256 插件算的（城镇/任务中约 800 region，全部重载后 1308）；对 fork 不够。4096 足够：1022 插件全加载初始约 3120 region；live reload 时每个被重载插件同时占 2 个模块槽（当前 + 旧镜像），N + R ≤ 1022 → 最多约 511 个插件同时持有两代镜像，region 约 2600。
+  - 上游 `MAX_MODULES = 12 + 2 * MAX_PLUGINS + 1` 为每个重载插件预留旧镜像 + 新镜像 + 1 个空槽；fork 的 1022 插件套该式需 2057 个模块，与 1024 冲突。保留 1024 后 live reload 仍可工作，但必须要有空闲模块槽：模块表占满（例如 1022 插件全部加载）时，变更的插件无法载入替换镜像。为此在 `reload_plugin_code` 加入 fork 限额处理：`g_nmodules >= MAX_MODULES` 时返回 `restart_reason`（`"module table full (1024 modules; a reloaded plugin keeps its old image)"`）；32 MiB 重载区（`RELOAD_BASE = PLUGIN2_END - 0x2000000`）用尽时返回 `"reload memory region full (32 MiB kept below PLUGIN2_END)"`。两种情况都计入 `restart_only` 并写入 log.txt，不会误报为加载失败或触发 FATAL。`at_high` 初始加载与 scoped companion staging 都以 `RELOAD_BASE` 为上界，不再占用重载区（`forge_scoped.inc` 的 `scope_stage` 高区检查改为 `RELOAD_BASE`；`RELOAD_BASE` 定义提前到 `forge.c` 顶部）。
+  - 上游 PR #613 的 `ABlock.mod` `uint16_t` + `_Static_assert(MAX_MODULES <= UINT16_MAX + 1)`、可复用 trampoline（`reusable_trampolines[1024]`）、按模块号索引的 `alloc_live[]`/`untracked[]`、`reload_hooks[4096]` 等均按 1024 规模编译通过。`plugins[]`/`scopes[]`/`found[]` 仍为 1022；`overlay.cpp` 的 `names[MAX_PLUGINS]` 足够（scoped + global 合计 ≤ 1022，受 `g_modules` 上限约束）。
+  - 32 MiB 重载区是上游按 256 插件定的；fork 1022 插件下每个插件首次重载都从该区分配新镜像，会更早用尽，用尽后按上述规则降级为“需要重启”。
+- 冲突处理：
+  - `docs/STATUS.md`：上游为 CRLF、本 fork 为 LF，整文件冲突；保留本 fork 完整中文 STATUS 与既有同步段落（不改写旧引用），在末尾追加本节；上游新增两段原文记录于后。
+  - `runtime/rt.h`、`runtime/kernel.c`、`runtime/forge.h`：见上；fork 其余内容（`GU_CONTENT_*` 区域、OHOS 调度、`MAX_MODULES` 相关声明等）保留。
+  - `runtime/forge.c`（整文件冲突，6 处）：合并上游 live reload 全套（`reload_plugins`/`reload_plugin_code`/`forge_request_reload`/`forge_reload_status`/`forge_reload_blocked`、hooks/patches/sockets/ImGui context hook 日志与 `forge_imgui_unload`、`plugin_supported` 拆分、`settings_panel_mod_reload`、`RELOAD_BASE`、`source_hash`/`path`/`capacity`/`plugin_bind`）与本 fork 的 scoped companions/narrow bridge（`forge_scoped.inc`、`forge_plugins_off`/`MHGU_DISABLE_FORGE`、legacy SDK 去重与 `skip_sdk`、`forge_plugins_imgui` 的 `scope_imgui`、`forge_rm_input_sticks/touch`、scoped fs 钩子、`at_plugin`/`at_high` 静态游标、`plugin_initializers` 跳过 duplicate SDK、`gu_styles_update`/`runtime_mods_frame`）。`hook_install` 仍作为 `hook_install_owned` 的包装（按 `plugin_code(detour)` 认领 owner）；scoped gate 的 detour 在 `FORGE_END`，日志 owner 为 NULL，undo 时不碰 `fnhook_set`；reload 只遍历全局 `plugins[]`，scoped companion 本身不热重载。另加：若某 scoped companion 导入了某全局插件的符号，该插件重载返回 restart needed；scoped companion 导入检查与全局插件导入检查（`loader_module_imports_from`）并存。
+  - `runtime/loader.c`：fork 的 `scoped_start`/`loader_load_scoped_nro`/`scoped_symbols` 与上游 `loader_discard_nro`、`loader_module_exports_suffix`、`loader_module_imports_from` 合并；`loader_find_symbol` 仍在 `scoped_start` 前停止。`loader_discard_nro` 只丢弃表尾候选模块（scoped companion 在它之下），并同步回退 TLS 游标。
+  - `runtime/forge_imgui.c`、`runtime/overlay.cpp`、`runtime/mods.h`、`runtime/cheats.c/.h`、`runtime/settings_panel.h`：自动合并；fork 的 `mhguxx-relink.ini`/legacy 名、scoped asset、overlay 触控/直播/云面板等保留，上游的 `forge_imgui_unload` + context hook 表、`names[MAX_PLUGINS]`、`cheats_version`/`follow_cheats`、`mods_reload_*` 均生效。
+  - `runtime/mod_reload.c`（新文件）：上游文件重载钩子（`nn::fs::OpenFile/CloseFile/GetFileSize/ReadFile*/GetEntryType`，`app:/` 经 `romfs_host_path`/`romfs_host_type` 走实时树）原样并入；`mods_reload_files()` 复用 fork 的 `mods_romfs_layers`（已含 `runtime_mods_romfs_layers`），因此 reload 也会重扫 Runtime Mods 的 romfs 层。
+  - `runtime/romfs.c/.h`：fork 的 `romfs_list_count/at` 与上游 `romfs_reload`/`romfs_host_type`/`host_file`/live tree 并存；`romfs_host_path` 改为上游的线程本地副本 + live tree 查找。**注意**：Runtime Mods 的 `rm.romfs_read`/`romfs_list_*` 仍基于启动时挂载镜像索引（固定 offset 表）；live reload 只刷新游戏 `nn::fs` 新打开的 `app:/` 文件与 Forge/RM 的主机路径查找，新增/删除文件对 `romfs_list` 不可见，已挂载镜像的 offset 不变（上游设计如此）。
+  - `runtime/mods.c`：自动合并上游代码补丁 undo 日志与 `mods_reload_patches`（仅代码补丁可重放；数据补丁/替换 subsdk 需重启）及 fork 的 `runtime_mod.h`、`mods_romfs_layers`；`mods_patch_module`/`ips` 采用上游新行为（EOF 校验、`patch_ids`/`patch_known` 按 `MAX_MODULES`）。
+  - `runtime/actions.h/.c`、`runtime/hle/input_view.c`、`runtime/host_input.c`、`runtime/config.c/.h`、`runtime/config_store.c`、`runtime/settings_panel.cpp`、`tests/test_actions.c`：合入上游 128 位 `ActMask`/`ACT_BIT`（`act_interact_share` 以低/高 64 位原子存储）、`ACT_SHEATHE_RUN`/`act_sheathe_run_key`、Valor 架势保持（`g_stance_hold`、`KEY_Y_UP` 0x56、`KEY_Y_HELD*`、SnS `0x27`）、`HybridInput`（`config_live_hybrid_input`、`host_input_event`/`mouse_update` 指针与按键提示切换、`[Mouse] HybridInput` 默认与发布、保存/等值/重置、设置行 "Allow mouse when using controller" 与帮助）。保留 fork 的触控设置（`[Touch]` 表在 `[Mouse]` 之后；`live_touch_*`/combo 发布）、`LockOn`/`PersistentLockOn` 行（排在 hybrid 行之后）、`input_view.c` 的 weapon/style/prowler 发布（`ActMask` 适配）、`host_input.c` 触控/OHOS/流媒体逻辑、`settings_panel.cpp` 的 Rm/Forge/KeepScreens 视图、触控与云面板早退（`follow_cheats()` 放在云面板早退之前，保证 Cheats 页也跟随重载）。`config.h` 保留 fork 的 `aspect_ratio` 注释（`Auto`、1:1..10）。
+  - `runtime/loader.c`、`runtime/hle/input_view.c`：这两个文件此前沿用上游 CRLF，本次冲突解决后转为 LF（与 fork 早先对 `actions.c` 等的处理一致）；`git diff -w HEAD` 的实质改动为 loader.c +31 行、input_view.c +77/-21 行，`git diff --check` 通过。
+  - `docs/GAME-ACTIONS.md`：自动合并上游 SheatheRun/HybridInput 文档段与 fork 文档。
+  - 测试与字体：`tests/test_settings_locale.py` 自动合并上游 `forge_reload_blocked` 拒绝文案检查与 fork 八语言/字体检查；上游只为 zh/ko/es 补了新文案，fork 侧为 `runtime/settings_locale_{ja,fr,de,ru}.h` 补齐 10 条（Reload mods 6 条、SheatheRun 2 条、HybridInput 2 条），键顺序与 es 完全一致。日文沿用表内既有“武器をしまう”等措辞（避免新增字形），因此 `extras/mhguxx-relink-cjk.otf`、`tests/test_bundled_fonts.py`、`extras/fonts/README.md` 均未改动（字体/哈希与合并前一致）。
+- 上游 STATUS 新增两段原文（其上限数字为上游 256 插件 / `MAX_MODULES = 12 + 2 * 256 + 1` / 2048 region；本 fork 以 1024 / 1022 / 4096 为准，见上；原文写 `MAX_PLUGINS` 在 `rt.h`，上游实际已移到 `forge.h`）：
+
+```
+## Reload mods (PR 623, 2026-12-29)
+
+For mod makers: the Mods tab's "Reload mods" reads the running mods again without a restart (forge.c reload_plugins, on the
+game's thread after an update; mod_reload.c, mods.c mods_reload_patches, romfs.c romfs_reload). Refused in any network
+and with Hunter Search (ldn_offline, as Pause/Suspend) and while the game saves; asked again right before it runs.
+- Files: after the first reload the game's nn::fs opens of app:/ read the host files of a new tree. What is loaded stays
+  until its screen or area loads again. Only the mods the game started with; a mod turned on waits for a restart.
+- Code patches: put back and applied again, at the sites patched at the start only. Data patches need a restart.
+- Forge plugins: one whose file changed gets its hooks, patches, sockets and files undone and the new file loaded and
+  started. forge_onUnload (the port's own, optional; not 0: refused) runs first; without it a plugin holding memory needs
+  a restart. log.txt says "restart needed" and why.
+- A plugin that exports a function ending in _on_register, before or after the change, needs a restart (PR 624): library mods
+  (Purple-lib's purplelib_on_register, WishFinder's wishfinder_on_register) find it by name, call it once and may keep
+  pointers into the plugin. A new library's callback should be named <library>_on_register: under another name it is missed.
+- The lists of what a plugin made (reload_hooks, patch_notes, reload_sockets) never refuse the plugin anything: with one
+  full, that plugin needs a restart to change. As merged, the 257th forge_patch_create of a normal game did nothing.
+- The open menu's Cheats tab follows the cheats folder read again (cheats_version), by file and name.
+
+Checked in game: a plugin swapped four times with 300 to 400 patches and a hook, files added / changed / deleted, refused in a
+hub and with Hunter Search. Not checked: during a quest, changed exefs patches, Linux, Android.
+
+## Forge plugin limit: 256 (PR 613, 2026-12-29)
+
+At most 256 plugins (rt.h MAX_PLUGINS; was 126, and 510 as PR 613 was merged): what Eden loads. Ryujinx and the console
+stop at 64 loaded modules, so a bigger set of plugins does not fully load there. The ones past the limit are skipped, and
+log.txt names them.
+- MAX_MODULES is larger than the plugins need: a reloaded plugin keeps its older copy, and the new file loads into a free slot.
+- The kernel's region table (kernel.c MAX_REGIONS) has to be 2048: 256 plugins take about 800 regions in town and in a quest,
+  1308 once all of them were reloaded. A reload used to add a region every time; a slot used again no longer does.
+- Fixed with it: the plugins' malloc count kept the module's number in a byte, so from number 256 on (the 255th plugin) what
+  a plugin freed was taken off another one, and log.txt warned of 10 MB held by a plugin that held 4 KB.
+- The Forge menu's Loaded Plugins list named only the first 16 (the overlay's own array; the others loaded and ran). It now
+  holds MAX_PLUGINS, which moved to forge.h for it.
+
+Checked on Windows with 258 small test plugins: 256 loaded and 2 skipped, in town and in quest 101, all 256 reloaded eight
+times in a row in town. Not checked: that many real plugins with their hooks, Linux, Android.
+```
+
+- 验证（Linux 主机，12 线程；无游戏文件、无真实 Forge 插件夹具）：
+  - `make -j12` 通过；仅 `runtime/settings_panel.cpp` 有 2 个既有 `-Wunused-*` 警告（`swapped_before`、`screens_ask`）。
+  - `make test-settings-panel` 通过；`make test-actions` 2,983,536 checks / 0 failures；`make test-settings-locale`（含 `test_bundled_fonts.py`、`test_settings_locale.py`）通过；`make test-touch-buttons`、`make test-touch` 7,011 checks、`make test-midjoin` 75 checks、`make test-gu-content`、`make test-cheats`、`make test-settings` 全部通过。
+  - `make ci` 通过：native-abi v17 OK、layering OK、docs-links 100 files / 0 broken、audio-pack 57 checks、rmod_check 0 error / 0 warning、runtime-mod 2,419 checks ×2（LuaJIT 与 Lua 5.4）、mod-shaders、touch-buttons、settings-locale。
+  - `make leak-runtime-mod` 通过：valgrind 0 bytes definitely lost、ERROR SUMMARY 0 errors；正常 2,419 checks、valgrind 跳过 WASM 的 1,991 checks 均 0 failures。
+  - `git diff --check` 通过。
+- 未验证 / 风险：
+  - 未在真实游戏、Windows、Android、OHOS 上运行；本次只做了编译与主机测试。上游 live reload 是在 Windows 用真实/测试插件验证的；fork 的 1022 插件 run204 为此前手动验证，本次没有重跑 1022 插件 + live reload 的实机组合。
+  - fork 的 1022 插件上限与 live reload 没有同时留足余量：1022 插件全加载时模块表已满（1024 槽），任何插件变更都会报 “restart needed: module table full”；32 MiB 重载区用尽时同样报 “restart needed: reload memory region full”，不会崩溃或误报。需要同时热重载大量插件时应重启（或调整上限）。
+  - scoped Forge companions（`rm_native_forge_v1`）不参与 live reload，仍由 RM 侧管理生命周期；只对全局 `plugins[]` 热替换。scoped companion 导入某全局插件符号、或全局插件导入其他全局插件符号时，相关插件重载报 restart needed。`forge_onUnload` 仍是宿主可选的卸载回调。
+  - `mods_reload_patches()` 在末尾把 `nundo` 清零后返回 0（上游实现），`reload_plugins` 不会因代码补丁刷新单独增加 “reloaded” 计数（文件刷新 `mods_reload_files()` 通常已使 `ok >= 1`）；保留上游行为未改。
+  - Runtime Mods 的 `rm.romfs_read`/`romfs_list_*` 仍读启动挂载索引（见 romfs 节），live reload 不改变 RM 内容注册表/资源表；新增/删除文件在重开画面后对游戏 `nn::fs` 生效，但 `romfs_list` 仍是启动时的列表。
+  - 上游测试文案与数字（256 / 2048 / 525）与本 fork（1022 / 4096 / 1024）不同；本 fork 保留自己的上限与 run204 记录，仅在合并段注明。
+
+## 上游同步 2026-12-30（第五批：Android 大模组合并与多线程合并 + Late join 攻城/破坏物）
+
+- 合并 `upstream/master`（`morerokk/MHGURecomp`）自 merge-base `3fbab58f` 起的 2 个提交（upstream tip `b6a9f794`，合并前本 fork master `393755fb`；备份分支 `backup/pre-upstream-2026-12-30f`）：
+  - `5de5f646`（Android: no more black screen while a big mod is applied, and merges on several threads）：`runtime/arcmerge.c/.h`、`runtime/romfs.c`、`runtime/platform/linux.c`、`runtime/nvn/vulkan/device.c`、`runtime/nvn/vulkan/vk_driver.c/.h`、`runtime/services/fs.c`、`docs/CUSTOM-DRIVERS.md`、`docs/STATUS.md`。
+  - `b6a9f794`（Late join: sieges and broken objects reach the newcomer）：`runtime/hle/latejoin.c`、`docs/STATUS.md`。
+  - 上游两提交合计 11 个文件、+345/-54 行；不涉及 Forge 上限、模块表或 region 表。
+- 冲突处理：仅 `docs/STATUS.md` 整文件冲突（上游 CRLF、本 fork LF）；保留本 fork 完整中文 STATUS 与既有同步段落（不改写旧引用），在末尾追加本节；上游新增原文记录于后。其余 10 个文件无冲突：`runtime/arcmerge.c/.h` 与 `runtime/hle/latejoin.c` 因本 fork 无本地改动直接取上游版本，`docs/CUSTOM-DRIVERS.md`、`runtime/romfs.c`、`runtime/platform/linux.c`、`runtime/nvn/vulkan/device.c`、`runtime/nvn/vulkan/vk_driver.c/.h`、`runtime/services/fs.c` 7 个文件自动合并；逐个核对 fork 本地改动与上游改动并存（见下）。
+- 代码合并核对：
+  - `runtime/arcmerge.c/.h`：本 fork 相对 merge-base 无本地改动，直接采用上游新版。`merge_used` 用 `u_lock` 保护 `u_key`/`u_n`/`u_alone`（`romfs.c` 多线程合并同一 mod 的归档时不再竞争）；`arc_merge_cached` 新增 `change` 参数并抽出 `merge_name`，0.23.1–0.24.2 以旧缓存名（version `3`）写出的合并归档由一次 `stat` + `rename` 接管成新名字，不再重做（只接管单文件合并，不接管两个 mod 之间的合并）；`arc_merge` 在 `orig == prev` 时只打开 `orig` 一次并令 `p = o`，`done` 时不再重复 `arc_free`。
+  - `runtime/hle/latejoin.c`：本 fork 相对 merge-base 无本地改动；自动合并后与 `upstream/master` **逐字节一致**（`git diff --exit-code upstream/master -- runtime/hle/latejoin.c` 通过，blob `270e14e2`）。新增：`send_stage` 由任务宿主给新人补发关卡状态——每个已有最后动作（`KOBJ_ACTION != 0xff`）的对象发消息 112，有攻城时发消息 102 的攻城阶段（`sQuest +0x1776`）与要塞 HP（`+0x1772/+0x1774`）；`StageInfo`（36 字节）随 `QuestInfo`/`BoxInfo` 发送，新人进入 hunt 约 3 s 后取一次（`hear_stage`），补上龙击枪时钟（`stage +0x36c/+0x370`）与各对象损坏次数（`KOBJ_DAMAGE +0x183`）；`send_em_action` 在重发怪物动作时对超过 5 s 的长动作（如老山龙行走）换用怪物当前位置/朝向，所有动作换用当前 HP；`Msg` 增加 `at` 时间戳（`keep` 记录）；`latejoin_udp_received` 接受 `StageInfo`；`let_in` 接入 `send_stage`/`send_em_action`；`setup` 重置 `g_stage_from`/`g_stage_done`。协议 `VERSION` 未变，`StageInfo` 按长度识别，旧对端会忽略该消息。
+  - `runtime/romfs.c`：自动合并；本 fork 的 `romfs_prefix`/`romfs_list_count`/`romfs_list_at`（P4 目录枚举，34 行）原样保留在 `romfs_file_at` 之后；上游新增 `merge_ahead`（每 mod 的归档合并最多 8 线程，同时合并中的归档受 `MERGE_BYTES = 256 MiB` 预算限制；mod 之间仍串行）、`merge_arc`、`find_merges`、`merge_thread`、`count_file` 及 `File` 的 `counted`/`ahead`/`taken`/`merged`/`msize` 字段，`check_ahead`/`merge`/`keep_partial`/`apply_partial`/`layered_tree` 的进度计数与并发合并逻辑均生效。`git diff upstream/master -- runtime/romfs.c` 仅剩 fork 的 34 行目录枚举行。
+  - `runtime/platform/linux.c`：自动合并；fork 的 `MHGU_MOBILE`/OHOS 分支、写入监视默认 mprotect、`plat_user_dir` 的 `MHGUXX-Relink` 重命名与旧目录迁移、X11/符号名等全部保留；上游 `plat_use_begin` 的 open/lock 失败日志（`[main] ... can't be opened` / `can't be locked`）并入。
+  - `runtime/nvn/vulkan/device.c`：自动合并；fork 的 OHOS 表面/帧生成/触控/运行模组关闭等改动保留；上游 `#include "../../romfs.h"` 与 loading 线程 `if (frame_end(NULL, false, false) && romfs_mods_progress(NULL, NULL)) vk_driver_mods(true);` 生效。
+  - `runtime/nvn/vulkan/vk_driver.c/.h`、`runtime/services/fs.c`：自动合并；上游 `vk_driver_mods(bool)`（Android 应用 mods 期间撤下/恢复自定义驱动 crash marker，互斥保护）与 `fs.c` 的 Android 先 `backend_init()` 再 `romfs_open()`、之后 `vk_driver_mods(false)` 生效；fork 的 OHOS `libvulkan.so` 加载、云存档/快照（`cloud_save_mu`、`nativeCloudSaveSnapshot`、`mhgu_ohos_cloud_snapshot`）保留。
+  - `docs/CUSTOM-DRIVERS.md`：自动合并；fork 的包名 `io.github.morerokk.mhguxxrelink` / `mhguxx-relink.ini` 等改名保留；上游新增“mods 应用期间（loading 画面出一帧后）撤下 marker，游戏自身首帧前恢复”说明生效。
+- 上限对账与 FORGE 文档：本批上游 2 个提交不涉及 Forge 上限；**本 fork 维持 1024 模块 / 1022 插件 / 4096 region**（见上节第四批对账；上游 PR #613 合并后最终为 256 插件 / 525 模块 / 2048 region）。同步更新 `docs/FORGE-COEXISTENCE.md`：把 §0 “PR #613 126→510 尚未合并 / 若合并再对账”、§1.1 表格 “PR #613（512/2048）仍 open”、§5 “上游 PR #613 若合并（126→510 插件、regions 2048）” 改为“PR #613 已合并并最终定为 256 插件 / 525 模块 / 2048 region；本 fork 在第四批同步对账后保留 1024 / 1022 / 4096，上游若再调整上限再对账”；状态日期更新为 2026-12-30（第四批同步后）。
+- 上游 STATUS 新增/修改原文（其数字与判断为上游视角；本 fork 上限以 1024/1022/4096 为准）：
+  - `b6a9f794` 在 `Fixed after the merge (2026-12-29)` 列表新增两条（并把旧句 “a monster can stand in the wrong place” 改为 “a little off”，把 `QuestInfo 48 bytes, BoxInfo 128` 行改为含 `StageInfo 36`）：
+
+```
+- What broke or moved in the stage was whole again for a newcomer (walls, rocks, gates: other collision than the others'), and
+  a siege's fort had its full HP there; the newcomer's game running the monster later would have told everybody that HP with
+  the next hit. A game says both once: an object's action as it plays (message 112, 0x715328), the fort when it is hit (102,
+  0x5aec00). An object keeps its last action (+0x185, 0xff none), so the quest's host now sends the state itself, with the
+  monsters' messages: a 112 per object that has one, and the siege's phase (sQuest +0x1776) and fort (+0x1772, +0x1774) if
+  there is one (send_stage; the log says how many). The game's own messages: any newcomer understands them, an emulator host
+  needs a plugin made from this file. The newcomer sees the pieces break as it arrives. (Patch by Scrimas, 2026-12-30.)
+- Tried in the Fortress (Lao-Shan Lung, two games). Before: the newcomer in phase 1 with 600 / 600, and one hit on the fort there
+  healed it for everybody (570 / 555 became 590 / 600). With send_stage: the same phase, fort and walls. Three things were left:
+  - The Dragonator: every game runs its clock itself (stage +0x36c state, +0x370 frames left, 0x703c7c), a newcomer's from the
+    start: ready there with 11 minutes to go for the others. The host's clock now goes along with QuestInfo (StageInfo, 36 bytes),
+    taken once, 3 s into the newcomer's hunt.
+  - How often an object's HP ran out (+0x183) makes its next action (0x715d7c); message 112 has it, but the game doesn't read it.
+    A newcomer's next hit on a wall at its second stage would put it back to the first for everybody. In StageInfo too.
+  - Lao-Shan Lung walks in a few very long actions, and the last action sent again had his place, heading and HP as it began: the
+    newcomer saw him set out from there and stay that far behind (1500 units after 20 s of walking). An action older than 5 s now goes
+    out with the monster's place and heading of now, and every one with its HP of now (send_em_action): within 300 units.
+  Vanilla has three quests there (11319, 90016, 1011037); mods with their own map on that stage use the same fort and Dragonator.
+  Rig: C:\MHGURecompile\scratch-siege (mkquest.py puts 11319 under a number the test save can post; siege.py).
+```
+
+  - `5de5f646` 在 `nativeNX/partial/` 段前新增 `Merges on several threads, and the mods indicator on Android (2026-12-30)` 一段，并在 `docs/CUSTOM-DRIVERS.md` 增加一条：
+
+```
+Merges on several threads, and the mods indicator on Android (2026-12-30): 0.25.0's new cache names merged every archive
+again at its first start, one at a time. A Poco X7 Pro with an HD mod (7600 archives in nativeNX/partial/) did 20 to 35 a
+second, so minutes, behind a black screen: Android started the renderer only at the game's nvnDeviceInitialize, after the
+mods, so nothing could show them (its log had no [vk] line at all). Now: romfs.c merge_ahead makes one mod's merges on 8
+threads (mods still one after another; at most 256 MB of archives held at once); services/fs.c starts the renderer before
+the mods on Android, on the thread that did it before; the count goes up as archives are merged (those of nativeNX/partial/
+all counted before the first); a merge made by 0.23.1 to 0.24.2 takes the new name instead of being made again
+(arc_merge_cached; not those between two mods). The custom driver's marker is away while mods are applied
+(vk_driver_mods): an app closed during a long merge isn't the driver's failure. Checked: the user's mods give the same
+merges as 0.25.0, byte for byte; emulator, 7627 archives: 28.8 s -> 4.6 s with the count on screen, 0.24's merges taken over in 1.7 s, the app killed or sent to the
+background while merging, a stand-in driver. Not measured on a phone. That log also says the cache was in use by another
+game (nothing old is removed then); why is unknown, and a lock that fails for another reason is logged now (linux.c).
+```
+
+```
+- The marker is away while mods are applied (once the loading screen has shown a frame): that can take minutes, and an
+  app closed meanwhile is not the driver's failure. It is back before the game's own first frame.
+```
+
+- 验证（Linux 主机，12 线程；无游戏文件、无 Android 设备/模拟器、无真实 Forge 插件夹具；`TMPDIR` 指向 workspace `.work/tmp`，未写 `/tmp`）：
+  - `make -j12` 通过（169 条 clang 编译/链接命令，退出码 0）；仅既有警告：`runtime/kernel.c:218`（`g_main_guest_thread` set but not used）、`runtime/hle/vi.c:34`（unused `display`）、`runtime/settings_panel.cpp:4072`（`swapped_before`）/`:808`（`screens_ask`）、Rust `gu-bindings` 4 条；本次合并涉及的 `arcmerge.c`/`romfs.c`/`latejoin.c`/`services/fs.c`/`platform/linux.c`/`device.c`/`vk_driver.c` 均无新增警告。
+  - `make test-midjoin` 75 checks 通过；`make test-settings-panel` 通过（重新链接新 `arcmerge.o`）；`make test-settings` PASS；`make test-gu-content` 全部模式（`MHGU_JIT=0`、`MHGU_JIT=1`、mixed、invalid、full）OK；`make test-touch` 7,011 checks / 0 failures。
+  - `make ci` 通过：native-abi v17（size=992）OK、layering OK、docs-links 100 files / 0 broken、audio-pack 57 checks / 0 failures、rmod_check 0 error / 0 warning、runtime-mod 2,419 checks ×2（LuaJIT 与 Lua 5.4）0 failures、mod-shaders、touch-buttons、settings-locale（2 tests + bundled fonts 6 tests）全部通过。
+  - `git diff --check` 通过。
+- 未验证 / 风险：
+  - 未在真实游戏、Android 设备/模拟器、Windows、OHOS 上运行；本次仅 Linux 主机编译与测试。上游的“Android 大模组合并不黑屏 + 8 线程合并 + 旧缓存接管 + 驱动 marker 撤下”由上游在 Windows 真实 HD 模组与 Android 模拟器验证；“Late join 攻城/破坏物/龙击枪/长动作”由上游在 Fortress（老山龙，双游戏）验证；本机均无游戏文件/真机，未复跑这些实机场景。
+  - `arcmerge.c` 的 `u_lock`、旧缓存名接管与单文件合并快速路径，以及 `romfs.c` 的 `merge_ahead` 8 线程路径，本机只做了编译/链接（`test-settings-panel` 链接 `arcmerge.o`），无合并缓存/游戏归档夹具，未做行为级回归；多线程合并的正确性依赖上游验证。
+  - `latejoin.c` 无单元测试覆盖（`test-midjoin` 只测 `net/quest_join_*` 与 VPacket，不链接 `latejoin.c`）；本次验证为与上游逐字节一致 + 编译通过，未运行游戏内 late-join。
+  - 协议兼容：`StageInfo` 为新增 36 字节消息，旧对端按长度忽略；`VERSION` 未变，未做新旧版本混用实测。`send_stage` 依赖宿主为 `g_own_quest`；由非宿主转发/模拟器宿主场景需对应插件包含本文件逻辑（上游已注明）。
+
+## Recent players: recent-players.txt (2026-12-30)
+
+A hunter's friend code only showed while they were in the hub (and in the menu only as a name), so the code of someone
+who left, or whose game crashed yours, was gone. ldn.c recent_note_locked now appends a line (local time, code, name)
+to recent-players.txt in the save folder when a hunter's hello (F_AUX 0xE9) comes, at once and with the file closed
+again, so a crash right after doesn't lose it. One line a stay, another when the code or name in the hello changes, at
+most 4, so a game that says a new one each time can't push the others out. At 64 KB (some 1000 lines) the older half
+goes. Never in log.txt, which players post. Not in it: games with FriendRequests Off (they send no hello), crossplay
+players, games older than link version 4. The code is what the other game says: a modified one can say another's.
+
+## FSR 3.1: static on RADV fixed, faster filter, sharper textures (PR 629 + 630, 2026-12-30)
+
+Issue #529: AMD's Vulkan backend put FSR's own textures in protected (encrypted) memory on RADV with TMZ (Phoenix APUs), so
+they read back as noise. Protected types are now skipped (docs/FSR-PORT.md, "Static on RADV"). Confirmed by the PR's author
+on a Legion Go; it can't be reproduced on NVIDIA or on Windows. On an older build `RADV_DEBUG=notmz` avoids it.
+
+FFX now gets the GPU's wave sizes and so uses its Lanczos table on AMD: ~1 ms less a frame on a 9800X3D's graphics (Balanced
+to 1920x1080, `gpuprof`, run-to-run noise ~0.5 ms). `MHGU_FSR_LUT=0`: the old filter. The texture LOD bias has the - 1 of AMD's
+guide, NativeAA included (0 -> -1): `MHGU_FSR_LODBIAS=0` at NativeAA, -0.58 at Quality give the old look. Compared in town and
+quest 101: more detail on the ground and wood, the HUD the same, a little more frame-to-frame change standing still (median
+0.34-0.38 of 255, before 0.24-0.30). The validation layer reports the same as before on NVIDIA and AMD, frame generation on.
+Untested: shimmer while moving (measured), Intel, Android.
+
+`make test-fsr` (the backend's memory types, the upscaler's jobs) builds on Windows too: MinGW's header, and stand-ins for the
+functions the memory test never calls.
+
+## 上游同步 2026-12-31：Windows 7、最近玩家、FSR 3.1 修复、F10 角色转储、道具栏图标、Autokick 扩展
+
+- 合并 `upstream/master`（`morerokk/MHGURecomp`）`b6a9f794..6cc5ad67`，共 14 个提交（含合并）：F10 角色颜色/灯光转储（#619/#569）、道具栏滚轮上方显示道具图标（#621）、Windows 7 文件夹枚举恢复（#628）与各 README 的 Windows 7 要求、`make test-fsr` 的 Windows 构建与 FSR 3.1 注释（PR #629/#630）、最近玩家文件 `recent-players.txt`、FSR 3.1 RADV 受保护内存修复、AMD Lanczos 表与 LOD bias 调整、Autokick 对“边喝药边走”和任务中切换风格的处理。备份分支 `backup/pre-upstream-2026-12-31`。
+- 自动合并：`Makefile`、`docs/FSR-PORT.md`、`runtime/config.c/.h`、`runtime/hle/chardump.c`（新）、`runtime/hle/itembar.c`、`runtime/net/hitsync.c`、`runtime/net/ldn.c`、`runtime/net/net.h`、`runtime/nvn/vulkan/*`、`runtime/platform/windows.c`、`runtime/settings_locale.h`、FSR 第三方源码与新增的 `tests/test_fsr_memory.cpp` / `tests/test_fsr_schedule.cpp`。
+- 冲突：`README.md`、`README.es.md`、`README.ko.md`、`README.zh-CN.md` 与 `docs/STATUS.md`。README 保留本 fork 的中文/多语言版本与既有结构，并按上游同步 Windows 7 要求、在各语言好友章节补充最近玩家说明；README 中本 fork 已删减的 Android 设置页细节不再引入。`docs/STATUS.md` 保留本 fork 的 LF 行尾与已有同步记录，补入上游新增的 F10 角色转储、Autokick 两段、道具栏图标、最近玩家与 FSR 3.1 修复说明。
+- 同步补丁：上游只在 `settings_locale.h` 的 zh/ko/es 表加入 Autokick 两个新字符串，本 fork 的 `settings_locale_ja.h`、`settings_locale_fr.h`、`settings_locale_de.h`、`settings_locale_ru.h` 同步补上，保持 `test-settings-locale` 全语言键一致（日语用词避开字体子集没有的字形）。
+- 验证（Linux 主机，`O=obj`，无游戏文件/真机）：`make O=obj -j12` 构建通过；`make O=obj test-fsr` 通过（memory / schedule）；`make O=obj ci` 通过（含 docs-links、effects、runtime-mod 双后端 2650/0、settings-locale 全语言与 bundled fonts 6）；服务端 Go 原版与联邦 Go `go test ./...` 通过。未做 Windows/Android/OHOS/实机验证。
+
+## 上游同步 2026-12-31（第二批：Late join 怪物再次攻击发布任务者）
+
+- 合并 `upstream/master`（`morerokk/MHGURecomp`）`7d086447`（Late join: monsters go for the hunter who posted the quest again）；仅改 `runtime/hle/latejoin.c` 与 `docs/STATUS.md`，`latejoin.c` 自动合并并与上游逐字节一致。备份分支 `backup/pre-upstream-2026-12-31b`（同步前创建）。
+- 内容：Late join 开启时，发布任务者的任务记录会回到 “recruiting”，游戏把未处于 “departed” 的猎人当作不在任务中，导致怪物只攻击其他玩家、发布者独自时甚至无人被攻击。现在发布者在任务开放期间也计为在任务中（`0x3e29f4` 对自己的 slot 返回 true），并在任务中关闭 Late join 时把记录恢复为 “departed”。上游记录：`docs/STATUS.md` 中 `Monsters ignored whoever had posted the quest` 段，验证帧数 `0.25.2 0/71` → 修复后 `22/17` 等。
+
+## 合并 LateJoin 与 XTH 中途加入（2026-12-31）
+
+- F1 → 网络页现在把 `[Multiplayer] LateJoin`（原生任务板延迟加入）与 XTH 中途加入归入同一个 **Joining ongoing quests** 功能，只显示一个总开关 **Allow joining ongoing quests**：切换时同时写入 `LateJoin` 与 `AllowLiveJoin`，旧的 INI 键仍保留读取以兼容现有配置和上游模拟器插件；运行时两个键都为 On 才启用（任一为 Off 则合并功能关闭）。LateJoin 是主路径；XTH 路径保留为房主仍在任务中、LateJoin 未开放时的 fallback。
+- 新增 `latejoin_open_quest()`：游戏线程在 `latejoin_tick()` 中缓存当前是否有其他猎人的 LateJoin 开放任务，F1 的 “Join an ongoing quest” 动作检测到开放任务时在屏幕上提示去任务板加入，不再发起 XTH sidecar admission；否则仍调用 `quest_live_join_request()`。
+- XTH fallback 接通 LateJoin 状态同步：侧车 admission 提交后，主机通过 `F_AUX 0xED` 发送 `QuestInfo` / `BoxInfo` / `StageInfo`（即使 `LateJoin` 对该任务关闭（例如其他猎人没开，合并开关本身为 On）也运行该路径），新加入者应用失败数、免费复活、目标进度、后续怪物波次、补给/交付箱、攻城/龙击枪状态和原始猎人数量；任务 ID、怪物初始 HP/actor staging 仍由 XTH 负责。房主离开后仍只有 LateJoin 路径可用，XTH 需要房主游戏在场。
+- 同步八种菜单语言的总开关说明、分组标题、提示文案和 F1 动作帮助；文档更新在 `docs/MIDJOIN.md`。
+- 验证：`make -j4`；`make test-settings`；`make test-settings-panel`；`make test-settings-locale`；`make test-midjoin`。未做实机双开/房主离开场景复测。

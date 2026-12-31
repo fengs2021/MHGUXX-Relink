@@ -298,6 +298,16 @@ pub(super) unsafe fn controlled_entry(actor: u32) -> Option<&'static Entry> {
     unsafe { equipped_entry(actor) }
 }
 
+// Called by the RM host for a guest register, not necessarily a hunter pointer.
+// Validate roster membership before examining equipment or class data.
+#[unsafe(no_mangle)]
+extern "C" fn gu_actor_style(actor: u32) -> u32 {
+    if actor == 0 || !gu_bindings::service::on_game_thread() {
+        return 0;
+    }
+    unsafe { controlled_entry(actor) }.map_or(0, |entry| entry.style.id)
+}
+
 unsafe fn controlled_style(actor: u32) -> Option<&'static Style> {
     Some(unsafe { controlled_entry(actor) }?.style)
 }
@@ -826,6 +836,7 @@ pub(super) fn install(base: u32) -> bool {
     install!(base, encode);
     install!(base, decode);
     install!(base, game_style);
+    arts::install(base);
     install!(base, art_ready);
     install!(base, art_capacity);
     install!(base, art_compatible);

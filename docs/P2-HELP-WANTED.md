@@ -1,8 +1,13 @@
 # P2 预览版待补全的困境 / Help wanted（欢迎 PR）
 
-> 对应预览版：`0.30.0-preview`（2026-12-28，第六版；**当前唯一保留的 release/tag**；旧 preview 0.25–0.29 已于 run209 清理，0.28 已撤回）。**0.30.0-preview 已包含 0.29 之后的 PR #47–#55、Forge 上限 1024 与 #41/#48 清理；当前 master 已合入 PR #56/#57/#58/#60/#61（run213），下一次预览版需重建；当前基线见下；下一次预览版待本页未完成项推进后构建。**这里如实列出 **还没做完 / 卡住 / 缺实机验证** 的部分，以及有意者可以怎样通过 PR 帮忙。
-> 当前 master 基线（run224 后；**1.0-preview** 已发布，其后合并 PR #68/#69/#70 尚未发布下一版；独立版本号；旧 0.30.0-preview 已清理；PR #56–#67 + 上游 #573 已合入；Forge 上限 1024/1022；内置内容 port 已清理）：`make ci` **2191 checks** 双后端（LuaJIT + Lua54）+ test-runtime-pcm + audio-pack 57 + docs-links **97/0** + hit-settle-csv 7 + rmod_check **24**（`test_mhgu_ports` 已移除）+ test-layering + native-abi v17 + `test-settings-locale`（6）+ `test-gu-content` **461/461/473/0** hooks；`make leak-runtime-mod` 正常 **2183/0** / skip-WASM **1769/0**（valgrind 0/0）；`make test-settings-panel`/`test-settings`/`test-touch`/`test-touch-hud`/`test-touch-icons` 通过；宿主导出 **59 项**；RM 架构/冲突规则见 [RUNTIME-MODS-ARCHITECTURE.md](RUNTIME-MODS-ARCHITECTURE.md) §6；Android IME/轴输入修复见 [ANDROID-INPUT-FIXES.md](ANDROID-INPUT-FIXES.md)；OHOS 超帧/超分见 [PORTING-framegen-upscale-vrs.md](ohos-accel/PORTING-framegen-upscale-vrs.md)。
+> 对应预览版：**`1.1-preview`**（2026-12-31，run225；Linux + Android 本机打包；Windows 由组织 Windows 成员构建、维护者核验后已上传；`1.0-preview` 已按约定清理，当前只保留 `1.1-preview`）。**当前 master 基线**：V18 B1.1 PR #88 已合并（`1.1-preview` 之后；下一预览版将含 V18 B1.1）；`make ci`（1.1-preview 时点 2650；V18 合并后 2865×2）/ `test-actions` 2,983,536；1.1-preview exports 67、V18 后 69。**下一版**：含 V18 B1.1 的预览版（B1.2/B4-min/B2 推进后）。
+> 历史基线（2026-12-31 03:40 校对；`master = 2284d82b`；**1.0-preview** 已发布，其后合并 PR #68–#84 + 上游同步 + 加载器依赖分级/诊断 + guest-call-raw + 内容注册扩容 + 自定义村庄/兼容性报告 + 联邦 v3.5 + 可选 Effekseer 渲染（默认关闭）；**1.1-preview 已包含这些及 #86/#87/MHXX 等；V18 B1.1 PR #88 未合入**；作者 Windows 实机验证通过）+ xianjue-fx 示例（PR #82，作者 Windows 实机；维护者 Linux 核心/Relink C 测试通过）+ PR #83/#84 怪物攻击追踪/精准翻滚帮助头示例（作者 Windows 离线实机；维护者 Linux 假宿主 C 测试/ASan/UBSan 通过），尚未发布下一版；旧 0.30.0-preview 已清理；Forge 上限保留 fork 1024/1022/4096；内置内容 port 已清理）：`make ci` **+ test-effects（C++ 状态机 + 31 SDK pin tests）+ test-xianjue-fx（PR #82 core/Relink C 测试）+ test-sdk-helpers（PR #83/#84 假宿主 C 测试 + 示例 .so 编译）** **2650 checks** 双后端（LuaJIT + Lua54）+ test-runtime-pcm + audio-pack 57 + docs-links **110/0** + hit-settle-csv 12 + rmod_check **35** / rmod_list **18**（`test_mhgu_ports` 已移除；15 示例 0/0，默认列表不变；examples 顶层 22 / 递归 23 个 `mod.ini`）+ test-layering + native-abi v17 + `test-settings-locale`（2+6）+ `test-gu-content`（466 hooks / 439 originals、478/451；PR #82 后未重跑）；`make leak-runtime-mod` 正常 **2538/0** / skip-WASM **2120/0**（valgrind 0/0；PR #78 前；#78 后未重跑）；`test-actions` 2,983,536 checks/0；宿主导出 **67**（含 town query/request；`EFFEKSEER=1` 另加 17 实验入口）。
 > 权威 API/规范：[RUNTIME-MODS-API.md](RUNTIME-MODS-API.md)；教程：[RUNTIME-MODS-GUIDE.md](RUNTIME-MODS-GUIDE.md)；路线图：[RUNTIME-MODS-ROADMAP.md](RUNTIME-MODS-ROADMAP.md)。
+
+## SDK 帮助头示例：怪物攻击追踪 / 精准翻滚（PR #83/#84，2026-12-31）
+
+- **已做**：只读 C11 帮助头 + 最小示例：`sdk/runtime-mod/lib/monster_attack.h` + `examples/monster-attack-trace`（PR #83，`4b07dd95`，合并 `dc557f11`）与 `sdk/runtime-mod/lib/precise_roll.h` + `examples/precise-roll`（PR #84，`c45f7a7a`，合并 `46d7cb6c`）。仅新增文件，不改运行时/宿主 ABI/导出/游戏参数；`make test-sdk-helpers` 已接入 `make ci` 与 Linux CI；`make -j12`/`make ci` rc0、docs 110/0、`test-runtime-mod` 2650×2、`rmod_check` 默认 15 示例 0/0。证据 [evidence/2026-12-31-pr83-pr84-monster-helpers.md](evidence/2026-12-31-pr83-pr84-monster-helpers.md)。
+- **待补/缺实机**：Linux（及 Windows 其他配置）真实游戏逐项复测——作者已在 Windows Relink 1.0-preview 离线任务记录 #83（quest 605：5 登记/4 首次接触；quest 639 两怪：43/7；8 组同 tick 双通道）与 #84（8 次运行、49 次普通翻滚、12 次成功、8 次先覆盖后无敌外重叠被拒），Linux 真实游戏未跑；30/240fps 实机、联机/远程猎人、弹道作为成功源、特殊回避/延长计时、其他怪物种类与双源同时回避（仅确定性测试）未覆盖；两个示例源目录非 drop-in（缺 `trace.dll`/`roll.dll`，直接 `rmod_check` 各 1 个预期 error；递归 examples 23 个 `mod.ini`，顶层 22）。
 
 ## 内置内容 ports / 转换器清理（run205，2026-12-28）
 
@@ -44,7 +49,8 @@
 
 ## PR #68/#69/#70 审查/合并（run224，2026-12-29）
 
-- slamacraft：**#70**（`0165468b`）Windows hit-settle CSV `
+- slamacraft：**#70**（`0165468b`）Windows hit-settle CSV `
+
 ` 空行修复 + 原始输出测试；**#68**（`ff930853`）WASM 索引场景三角形 `rm_scene_submit_indexed_v1`（复用 `RmSceneIndexedV1`/scene queue，4B/2B 对齐、线性内存/上限/索引校验，无 ABI 变更）；**#69**（`c23967e1`）WASM `rm_registration_error_v1`（9 个同步注册入口按 callback/嵌套隔离捕获 `set_error`，成功清空，无堆分配/ABI 变更）。
 - 三个分支均无 CI checks（org Actions 禁用，未重跑 Windows CI）；本地 `make ci` **2191** 双后端、docs 97/0、`RM_WASM=0` **1769**、`test-rmod-sdk`、`test-native-abi` v17、`test-hit_settle_csv.py` **12**、`test-gu-content`、`test-actions` 2,983,473 全部通过后合并。未验证 Windows/Android/真机/游戏内渲染；证据 `evidence/p2/run224-pr68-pr69-pr70.txt`。
 
@@ -249,7 +255,7 @@
 **已做**：
 - 三端 `rm.net_ldn_*`（Lua/WASM）与 native 可选导出 `rm_native_net_ldn_v1`（getter、48B、导出 47→**48**）：在游戏 vsock/LDN 虚拟网络上开 UDP socket（外部视觉同步插件用 `_ZN2nn6socket*` 的同一链路；`rm.net_*` 仍是宿主 OS socket）。
   - Lua：`rm.net_ldn_open([port]) -> handle, bound_port`；`rm.net_ldn_send(h, data)`（广播到绑定端口）；`rm.net_ldn_sendto(h, "a.b.c.d", port, data)`；`rm.net_ldn_recv(h, max) -> data, from_ip, from_port`（非阻塞；无包返回 nil）；`rm.net_ldn_close(h)`。
-  - WASM：`rm_net_ldn_open/send/sendto/recv/close`（`rmod_wasm.h`；recv 暂只返回数据长度）。
+  - WASM 见 `rmod_wasm.h`。原有 `rm_net_ldn_open/send/sendto/recv/close` 保持兼容，`rm_net_ldn_open_bound` 可读实际绑定端口，`rm_net_ldn_recvfrom` 可取发送方虚拟 IPv4 地址和端口。
   - Native：`RmNativeNetLdnV1{open,send,sendto,recv,close}`，recv 返回发送方 IP/port（`>=0` 字节/0 空包/-1 无包/-2 错误）。
   - 实现：`runtime/net/ldn_mod.h` + `vsock.c`（`vsock_host_*`）+ `runtime_mod_net.c` 句柄表（每 mod 16 个；`remove_mod_bits` 自动关）+ `main.c` 绑定；headless 不链接 vsock（假 ops 测试）。
 - 验证：`test-runtime-mod` **1400**（+7；`test_net_ldn_api` + `net-ldn-test` fixture 走真实 Lua 路径、假 ops 断言广播 dst `ffffffff:47350`/单播 `7f000001:1234`/recv 来源 `169.254.1.2:47350`）；native/WASM fixture 错误路径；`test_native_abi` 48B 断言；真实游戏 run191：`open(47350)=1`、`send=4`、`sendto=6`、`recv=nil`（单机离线无大厅）、`close=true`，town 画面正常（`evidence/p2/run191-ldn-net.*`）。
@@ -371,13 +377,13 @@
 - 预览版通过 GitHub pre-release 发布，正式版自动更新器只跟随正式 latest；预览包（尤其 Android debug 包/Windows 包）的升级/覆盖安装流程需要真机验证。
 **需要帮忙**：在对应平台真机验证 Windows/Android 预览包并记录到 `docs/PORT-OHOS-MIGRATION.md`、`docs/evidence/`；补 OHOS HAP 构建/签名；若正式 Android 包需要同一签名升级，请用维护者的 release keystore 重新签名。
 
-## 6. 重新生成 `generated/` 并全量回归（发布质量项）
+## 6. `generated/` 重生成与全量回归（已完成，run223）
 
-**现状**：`tools/neon.py` 在 `generated/`（2026-12-20 生成）之后有 NEON 修正（`ff9c689`、`2668dbe` 等），因此 `make dist` 的 `GEN_ID` 守卫生效（当前 `generated/gen.id=db4b154441ed87b3`，当前工具期望 `6eff9791d1cb95fd`）。本次 `0.30.0-preview`（以及 0.29/0.28/0.27/0.26/0.25）的 **Linux/Android/Windows 构建沿用现有 `generated/`***（运行时/测试/实机均基于它通过）；为快速发预览未在发布前跑完整 `make gen`。
-**需要帮忙 / 正式版前必做**：
-1. 在持有游戏文件的机器上 `make gen GAME=<含 exefs/romfs 的目录>` 重新生成 `generated/`（会更新 `generated/gen.id`）；
-2. `make -j8`、`make ci`、`make leak-runtime-mod`，并重跑真实 save 副本任务（run105/107/108/137/148/153 等）确认 NEON 修正无回归；
-3. 用新 `generated/` 重新打包并更新证据/校验和；在正式版之前完成，预览版用户请知悉此限制。
+**已更新（run223，`1.0-preview`）**：`make gen` 已重跑，`generated/gen.id = 561a9ec084367a09` 与当前工具一致；PR #56–#67 + 上游 #573 后的 `generated/` 已用于 `1.0-preview` 打包，本项不再是发布阻塞。
+
+**后续**：NEON/生成器再变更时仍按原流程重跑 `make gen`、`make -j8`、`make ci`、`make leak-runtime-mod` 与真实 save 副本任务（run105/107/108/137/148/153 等），并更新证据/校验和。
+
+**原始记录（历史）**：`tools/neon.py` 曾在 2026-12-20 生成的 `generated/` 之后有 NEON 修正（`ff9c689`、`2668dbe` 等），`make dist` 的 `GEN_ID` 守卫曾在旧预览版触发；run223 已解决。
 
 ## 7. 其它待验证/小项
 

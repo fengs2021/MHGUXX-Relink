@@ -37,6 +37,7 @@ int main(int argc, char **argv) {
           "[Future section]\r\nFutureOption = preserve-me", f);
     fclose(f);
     set_env("MHGU_CONFIG", path);
+    set_env("MHGU_ROOM_TYPE", "");
     set_env("MHGU_WINDOW", "900x600");
     set_env("MHGU_FOV", "1.6");
     set_env("MHGU_FRAMERATE", "144.5");
@@ -44,7 +45,9 @@ int main(int argc, char **argv) {
     Config initial = g_config;
     config_load();
     Config c = config_editable();
+    assert(config_live_room_type() == 0);  // [Multiplayer] RoomType default: Auto
     assert(config_live_allow_live_join() == 1);  // [Multiplayer] AllowLiveJoin default
+    assert(config_live_late_join() == 1);  // [Multiplayer] LateJoin default
     assert(!config_live_accept_modded_damage());  // [Multiplayer] AcceptModdedDamage default
     assert(c.width == 0 && c.height == 0 && c.render_w == 0 && c.render_h == 0);
     assert(fabsf(c.fov - 1.1f) < 0.001f);
@@ -56,6 +59,41 @@ int main(int argc, char **argv) {
     char error[256];
     assert(config_save(&volume_only,error,sizeof error));
     assert(fabsf(config_live_fov()-1.6f)<0.001f && fabsf(config_live_fps()-144.5f)<0.001f);
+    {   // [Multiplayer] RoomType: Auto by default, an environment override, a hot INI setting and help text
+        const ConfigSetting *rs = config_setting("RoomType");
+        Config rt = config_defaults();
+        assert(rs && !rs->restart);
+        assert(config_parse(rs, "NoMods", &rt) && rt.room_type == 1);
+        assert(config_parse(rs, "AssistOnly", &rt) && rt.room_type == 1);
+        assert(config_parse(rs, "Vanilla", &rt) && rt.room_type == 1);
+        assert(config_parse(rs, "Modded", &rt) && rt.room_type == 2);
+        assert(!config_parse(rs, "maybe", &rt));
+        char room_path[1200];
+        snprintf(room_path, sizeof room_path, "%s.room", path);
+        remove(room_path);
+        FILE *rf = fopen(room_path, "wb"); assert(rf);
+        fputs("[Multiplayer]\r\nRoomType = NoMods\r\n", rf); fclose(rf);
+        set_env("MHGU_CONFIG", room_path);
+        g_config = initial; config_load();
+        assert(config_live_room_type() == 1 && config_editable().room_type == 1);
+        set_env("MHGU_ROOM_TYPE", "Modded");
+        g_config = initial; config_load();
+        assert(config_live_room_type() == 2);
+        set_env("MHGU_ROOM_TYPE", "");
+        g_config = initial; config_load();
+        Config rc = config_editable();
+        rc.room_type = 2;
+        assert(config_save(&rc, error, sizeof error) && config_live_room_type() == 2 &&
+               !config_restart_key("RoomType"));
+        char room_help[2048];
+        assert(config_help("RoomType", room_help, sizeof room_help) && strstr(room_help, "Default: Auto") &&
+               strstr(room_help, "NoMods"));
+        g_config = initial; config_load();
+        assert(config_live_room_type() == 2 && config_editable().room_type == 2);
+        remove(room_path);
+        set_env("MHGU_CONFIG", path);
+        g_config = initial; config_load();
+    }
     float camera_before=camera_fovy(0.5f,g_render_aspect);
     c.menu_confirm = MENU_CONFIRM_SOUTH; c.menu_scale = 170; c.forge_scale = 250; c.fps = 120; c.fov = 1.2f; c.volume = 25; c.confirm_exit = 0; c.language = 1; c.button_icons = 2;
     c.fxaa=0; c.msaa=4; c.vsync=0; c.face_buttons=FACE_LABEL; c.background_input=0; c.mouse_sensitivity=2.5f; c.mouse_sensitivity_y=1.5f; c.mouse_invert_y=1; c.mouse_smoothing=0.5f; c.mouse_capture=MOUSE_CAPTURE_HUNT;
@@ -88,7 +126,7 @@ int main(int argc, char **argv) {
     assert(config_save(&c, error, sizeof error) && !config_restart_required(&c));  // the next hub / search / zone
     char join[256]; config_live_ldn_join(join, sizeof join);
     assert(config_live_ldn_port() == 40123 && !strcmp(join, "10.0.0.7:40124") && config_live_sync_small_monsters());
-    assert(!config_live_allow_live_join() && !config_restart_key("AllowLiveJoin"));
+    assert(!config_live_allow_live_join() && !config_live_late_join() && !config_restart_key("AllowLiveJoin"));
     assert(!config_restart_key("Port") && !config_restart_key("Join") && !config_restart_key("SyncSmallMonsters"));
     c.bonus_content = 0;  // (bonus content at the next open)
     assert(config_save(&c, error, sizeof error) && !config_restart_required(&c));
@@ -177,7 +215,9 @@ int main(int argc, char **argv) {
     assert(config_help("Server", help, sizeof help) && strstr(help, " and Search Hubs shows") && !strstr(help, "Default"));
     assert(config_help("Key", help, sizeof help) && !strncmp(help, "Matchmaking key:", 16));
     assert(config_help("AllowLiveJoin", help, sizeof help) &&
-           !strcmp(help, "Allow joining an ongoing quest and admitting new hunters to this quest.\nDefault: On"));
+           !strcmp(help, "Allow joining an ongoing quest and admitting new hunters to this quest.\n"
+                         "The F1 menu has one switch for this and LateJoin; both keys must be On (either Off disables both).\n"
+                         "Default: On"));
     assert(config_help("DrawDistance", help, sizeof help) && strstr(help, "twice as far, 0.5 half") && strstr(help, "\nBetween 0"));
     assert(!config_help("NoSuchKey", help, sizeof help));
     // A second save must not append duplicate sections or change resolved Auto settings.
@@ -201,7 +241,9 @@ int main(int argc, char **argv) {
     assert(menu_confirm_position(MENU_CONFIRM_SOUTH,1,0,1)==1);
     Config fsr_config=config_editable();
     assert(config_defaults().sync_small_monsters==1);
+    assert(config_defaults().room_type==0);
     assert(config_defaults().allow_live_join==1);
+    assert(config_defaults().late_join==1);
     assert(config_defaults().accept_modded_damage==0);
     assert(config_defaults().share_urgent==1);
     assert(config_defaults().share_deviant==1);
@@ -679,6 +721,28 @@ int main(int argc, char **argv) {
         set_env("MHGU_CONFIG", path);
         g_config = initial; config_load();
     }
-    puts("PASS: INI round trip, Auto/Desktop, environment overrides, comments/unknown keys, duplicate aliases, quest removal, invalid input, atomic write failure, live volume and English/Spanish, icons, hot settings, keybinds and restart classification, a new player's menu language, AcceptModdedDamage.");
+    {   // [Multiplayer] LateJoin: on by default, hot, and its help is the default ini's comment (late join + plugin)
+        char late_path[1200];
+        snprintf(late_path, sizeof late_path, "%s.late", path);
+        remove(late_path);
+        FILE *lf = fopen(late_path, "wb"); assert(lf);
+        fputs("[Multiplayer]\r\nLateJoin = On\r\n", lf); fclose(lf);
+        set_env("MHGU_CONFIG", late_path);
+        g_config = initial; config_load();
+        assert(config_live_late_join() && config_editable().late_join == 1);
+        Config lc = config_editable();
+        lc.late_join = 0;
+        assert(config_save(&lc, error, sizeof error) && !config_live_late_join() &&
+               !config_live_allow_live_join() && !config_restart_key("LateJoin"));
+        char late_help[2048];
+        assert(config_help("LateJoin", late_help, sizeof late_help) &&
+               strstr(late_help, "Late Join Forge plugin") && strstr(late_help, "Default: On"));
+        g_config = initial; config_load();
+        assert(!config_live_late_join() && config_editable().late_join == 0);
+        remove(late_path);
+        set_env("MHGU_CONFIG", path);
+        g_config = initial; config_load();
+    }
+    puts("PASS: INI round trip, Auto/Desktop, environment overrides, comments/unknown keys, duplicate aliases, quest removal, invalid input, atomic write failure, live volume and English/Spanish, icons, hot settings, keybinds and restart classification, a new player's menu language, AcceptModdedDamage, LateJoin.");
     return 0;
 }

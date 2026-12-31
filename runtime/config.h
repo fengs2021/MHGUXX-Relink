@@ -10,6 +10,7 @@ extern "C" {
 
 enum { DISPLAY_WINDOWED, DISPLAY_FULLSCREEN, DISPLAY_BORDERLESS };
 enum { FACE_POSITION, FACE_LABEL };
+enum { GAME_BUTTONS_AUTO, GAME_BUTTONS_SWITCH, GAME_BUTTONS_XBOX, GAME_BUTTONS_PS, GAME_BUTTONS_KEYS };
 enum { COMBO_LENIENT, COMBO_STRICT };  // [Controls] ComboInputWindow (runtime/hle/combowin.c)
 enum { MENU_CONFIRM_ORIGINAL, MENU_CONFIRM_SOUTH, MENU_CONFIRM_EAST };
 enum { FXAA_ORIGINAL, FXAA_311 };  // [Anti-aliasing] FXAAMode (runtime/nvn/vulkan/exec.c)
@@ -56,6 +57,7 @@ typedef struct {
     int width, height;        // screen / window size (Fullscreen: the monitor mode)
     int render_w, render_h;   // the game's 3D resolution (16:9)
     int fps;                  // frame rate cap: 30..240
+    int background_fps;       // [Performance] BackgroundFPS: frame rate cap while another window has focus (0: same as fps)
     int vsync;                // VSYNC_*: Off (immediate), On = Low latency (mailbox), Smooth (FIFO, every frame shown)
     int msaa;                 // samples of the 3D scene: 1 (off), 2, 4, 8
     int fxaa;                 // the game's own FXAA pass: 1 on, 0 off
@@ -72,6 +74,7 @@ typedef struct {
     char ldn_join[256];       // local play: hosts to search besides the LAN (host[:port], comma separated)
     int sync_small_monsters;  // multiplayer: small monsters synced like large ones (runtime/net/emsync.c)
     int allow_live_join;      // [Multiplayer] AllowLiveJoin: permit outgoing mid-quest join requests and incoming joins to this task (XTH live join)
+    int late_join;            // multiplayer: quests can be joined after their host departed (runtime/hle/latejoin.c)
     int lag_compensation;     // multiplayer: melee and bow/bowgun hits count as the hunter saw them (runtime/net/hitsync.c)
     int accept_modded_damage; // [Multiplayer] AcceptModdedDamage: use hit reports even when the trust checks reject them (runtime/net/hitsync.c)
     int bonus_content;        // free downloads copied from a donor save into saves without any (runtime/services/bonus.c)
@@ -91,6 +94,8 @@ typedef struct {
                               // the mouse is the camera / right stick only and its buttons are the [Keybinds]
     int mouse_input;          // [Mouse] MouseInput: 0: the game takes nothing from the mouse (or a touch screen's taps,
                               // which come as a mouse): no camera, no clicks, no menu pointer (Forge's menu still has it)
+    int hybrid_input;         // [Mouse] HybridInput: a controller and the mouse used at once: a controller's press or stick
+                              // leaves the menu pointer where it is, and a click leaves the controller's button prompts
     float aspect_ratio;       // the picture's shape (width / height), 0: the window's (Auto); clamped to 1:1..10 (config.c)
     float fov;                // 3D camera field of view factor (1: the game's)
     int ui_anchor;            // where the HUD goes on a picture wider than 16:9: UI_*
@@ -131,20 +136,30 @@ typedef struct {
     int accel_preset;         // [Graphics] AccelPreset: ACCEL_*, kept for old inis (OHOS UI uses upscale now)
     int ohos_framegen;        // [Graphics] FrameGen: OHOS Graphics Accelerate Kit interpolation switch, 0 off / 1 on
     int updates;              // [Application] Updates: UPDATES_*, read by the updater (updater/updater.c), not the game
+    int update_notice;        // [Application] UpdateNotice: a newer release noted in the game (runtime/updatecheck.c)
     int shader_prewarm;       // [Performance] ShaderPrewarm: translate the game's shaders at start-up (nvn/vulkan/exec.c)
     int loading_indicator;    // [Performance] LoadingIndicator: the start-up's "Loading" corner (overlay.cpp); ini only
     int jit;                  // [Performance] JIT: interpreted code runs as host code (interp_jit.h, g_interp_jit); restart
     float draw_distance;      // [Graphics] DrawDistance: town NPCs' fade distance factor, 0 no limit (config.c npc_fade_dist2)
     int mute_in_background;   // [Audio] MuteInBackground: no sound while the window is not focused (config_audio_gain)
+    int voice_mode;           // [Voice] VoiceChat: 0 Off (microphone closed), 1 Always, 2 PushToTalk
+    char talk_key[32];        // [Voice] TalkKey: push to talk on the keyboard, by SDL's key name ("" none)
+    int talk_button;          // [Voice] TalkButton: push to talk on a controller (TALK_BUTTONS; 0 none)
+    int mic_volume;           // [Voice] MicVolume: the microphone, 0..100 %
+    int noise_suppression;    // [Voice] NoiseSuppression: the microphone through RNNoise
+    int voice_volume;         // [Voice] VoiceVolume: the other players' voices, 0..100 %
     int audio_output;         // [Audio] Output: AUDIO_OUT_*, the game's 5.1 mix folded to stereo or played as it is
     char audio_device[256];   // [Audio] Device: the playback device's name as SDL gives it; "" (or "Default") the system's
                               // default, followed when it changes (runtime/services/audio.c)
     int combo_window;        // [Controls] ComboInputWindow: COMBO_*, how long a press waits for a second button
+    int gyro;                 // [Controls] Gyro: the controller's motion sensors as the six-axis sensor, for mods (runtime/motion.c)
+    int game_buttons;         // [Controls] GameButtons: the controller pictures in the game's own prompts (Auto / Switch / Xbox / PlayStation / Keyboard)
     char ldn_server[256];     // [Multiplayer] Server: hub server for internet hubs (host[:port]); "" the default, "Off" none
     char ldn_key[64];         // [Multiplayer] Key: matchmaking key, hubs seen only by players with the same; "" public
     int ldn_direct;           // [Multiplayer] Direct: in an internet hub, game packets go straight between the players when
                               // their routers let them (hole punching; they see each other's IP address), else through the server
     int ldn_autokick;         // [Multiplayer] AutokickCheaters: our hub's host kicks players caught with a mod it lacks (net/hitsync.c, net/ldn.c)
+    int room_type;            // [Multiplayer] RoomType: ROOM_SETTING_*: kind of hub this game creates (net/roomkind.c, net/ldn.c)
     int ldn_friend_requests;  // [Multiplayer] FriendRequests: get friend requests and share the friend code in hubs (net/ldn.c)
     int ldn_friend_online_notices;  // [Multiplayer] FriendOnlineNotices: a notice when a friend comes online (net/ldn.c)
     int ldn_friend_hub_notices;     // [Multiplayer] FriendHubNotices: a notice when a friend opens a hub (net/ldn.c)
@@ -157,6 +172,8 @@ typedef struct {
     int fxaa_mode;            // [Anti-aliasing] FXAAMode: FXAA_*, which FXAA draws while FXAA is on
     int aniso;                // [Graphics] AnisotropicFiltering: 1 (off: the game's own), 2, 4, 8, 16: at least that much on
                               // the game's mipmapped textures (nvn/vulkan/textures.c vk_sampler)
+    int texture_dump;         // [Graphics] TextureDump: the game's textures saved to textures/dump/ (nvn/vulkan/texpack.c)
+    int texture_pack;         // [Graphics] TexturePack: TEXPACK_*, which of textures/load/ is used (nvn/vulkan/texpack.c)
     int smooth_gradients;     // [Graphics] SmoothGradients: the game's RGBA8 render targets as RGBA16 (nvn/vulkan/textures.c)
     int fix_kerning;          // [Graphics] FixKerning: UI text at exact places, even margins, kerning (hle/textlayout.c)
     int fix_walk_cycle;       // [Graphics] FixWalkCycle: the village walk's root motion evened out as it loads (hle/walkcycle.c)
@@ -225,6 +242,8 @@ typedef struct {
     int touch_look;           // [Touch] Look: 0..7: 01-bronze .. 08-flat-color-nofire (runtime/touch_icons.c)
     int touch_opacity;        // [Touch] Opacity: 30..100 percent, the on-screen icons' alpha
     int touch_floating_left;  // [Touch] FloatingLeftStick: place the movement stick at the finger's starting point
+    float touch_camera_speed; // [Touch] CameraSpeed: how fast a finger drag turns the hunt camera (1: about 90 degrees
+                              // for a drag of the screen's height)
     char touch_combo[TOUCH_COMBOS][TOUCH_COMBO_TEXT];       // [Touch] Combo1..6: the game's buttons one on-screen
                                                             // button presses together ("A+X", runtime/touch_combo.c); "" none
     char touch_combo_name[TOUCH_COMBOS][TOUCH_COMBO_NAME];  // [Touch] Combo1Name..6Name: its label; "" the button names
@@ -251,6 +270,7 @@ enum { BOTTOM_WINDOW_FULL, BOTTOM_WINDOW_WINDOWED };
 // This is to ensure gameplay remains stable on PC, while still allowing players to opt into crossplay by specifying a matchmaking key themselves.
 #define LDN_DEFAULT_SERVER "hub.mekcck.online"
 enum { UPDATES_ASK, UPDATES_AUTO, UPDATES_OFF };
+enum { TEXPACK_AUTO, TEXPACK_OFF, TEXPACK_GEAR, TEXPACK_ALL };  // [Graphics] TexturePack
 enum { HDR_GAMMA_OFF, HDR_GAMMA_22, HDR_GAMMA_24 };                   // [HDR] GammaCorrection
 enum { HDR_TONEMAP_VANILLA, HDR_TONEMAP_NONE, HDR_TONEMAP_RENODRT };  // [HDR] ToneMapper
 enum { HDR_FORMAT_AUTO, HDR_FORMAT_HDR10, HDR_FORMAT_SCRGB };  // [HDR] HDRFormat
@@ -278,11 +298,16 @@ extern uint32_t g_render_host[2];  // the 3D picture's real size: g_render_size,
 extern float g_rscale[2];          // resolution scaling: g_render_host / g_render_size (1: off). The game renders at
                                    // g_render_size, the renderer its screen-sized targets this much larger (textures.c)
 extern float g_render_aspect;      // the picture's shape, 1:1..10 (0.5..10 input; Auto = the window's): the 3D cameras' aspect (tools/gen.py PATCHES)
+extern char g_gpu_name[128];       // the Vulkan device's name (nvn/vulkan/device.c; empty before it is made)
+extern uint64_t g_gpu_vram;        // the card's largest device-local heap, bytes (TexturePack Auto); 0: not known
+extern int g_gpu_integrated;       // it shares the computer's memory (TexturePack Auto)
+int texpack_recommended(uint64_t vram, int integrated);  // TEXPACK_* for that graphics card
+int texpack_effective(void);       // TEXPACK_* in use (TexturePack Auto: texpack_recommended)
 extern float g_fov_scale;          // boot diagnostic value; camera_fovy reads config_live_fov()
 extern uint32_t g_ui_size[2];      // the game's 2D canvas size (tools/gen.py PATCHES: 0xdbcd48, 0xdbcd54)
 extern float g_ui_anchor_aspect;   // the HUD's width / height, 16:9 .. g_render_aspect (nvn/vulkan/exec.c)
 extern uint32_t g_fsr_output[2];   // FSR on: the size it upscales to (what g_render_size would be without it), else 0
-extern float g_fsr_lod_bias;       // FSR on: texture LOD bias for the lower render size, log2(render / output); else 0
+extern float g_fsr_lod_bias;       // FSR on: texture LOD bias for the lower render size (config.c fsr_lod_bias); else 0
 float camera_fovy(float fovy, float aspect);  // a 3D camera's vertical field of view for its aspect (gen.py PATCHES)
 float camera_aspect(float aspect);            // a 3D camera's aspect: the screen's, a preview's 16:9 shape (gen.py PATCHES)
 extern volatile float g_preview_box_aspect[4];  // model preview boxes drawn lately: shape (render pixels), when; and when
@@ -335,6 +360,17 @@ bool config_validate(const Config *config, char *error, size_t error_size);
 void config_runtime_init(const Config *effective); // After environment/Auto resolution at startup.
 bool config_runtime_ready(void);  // config_runtime_init has run: the live values mean something
 float config_live_fps(void);
+int config_background_fps(void);
+bool config_window_focused(void);
+bool config_update_notice(void);
+int config_voice_mode(void);
+int config_live_talk_key(void);  // [Voice] TalkKey as an SDL scancode (0: none)
+int config_talk_button(void);
+#define TALK_BUTTONS "None,Misc,Paddle1,Paddle2,Paddle3,Paddle4,Touchpad,Back,LeftStick,RightStick"
+float config_mic_gain(void);
+bool config_noise_suppression(void);
+#define VOICE_BOOST 2.0f  // VoiceVolume 100 %: voices this many times as loud as they come (rounded off past full scale)
+float config_voice_gain(void);
 void config_set_live_fps(float fps);
 void config_set_live_hdr(int on);  // (debug: the control file's "hdr 0|1"; not saved)
 float config_live_fov(void);
@@ -345,12 +381,14 @@ float config_live_mouse_smoothing(void);
 int config_live_mouse_capture(void);
 int config_live_menu_mouse(void);  // [Mouse] MenuMouse (any thread)
 int config_live_mouse_input(void);  // [Mouse] MouseInput (any thread)
+int config_live_hybrid_input(void);  // [Mouse] HybridInput (any thread)
 enum { MOUSE_CAPTURE_CLICK, MOUSE_CAPTURE_HUNT };  // a click in the window captures the mouse; or a hunt does as well
 float config_live_draw_distance(void);
 int config_live_fxaa(void);
 int config_live_msaa(void);
 int config_live_vsync(void);
 int config_live_face_buttons(void);
+int config_live_game_buttons(void);
 int config_live_camera_key_speed(void);     // [Controls] CameraKeySpeed (degrees a second)
 int config_live_stick_camera_smoothing(void);  // [Controls] StickCameraSmoothing
 int config_live_stick_deadzone(int stick);  // [Controls] Left/RightStickDeadzone (0 left, 1 right; percent)
@@ -417,9 +455,11 @@ int config_live_friend_hub_notices(void);     // [Multiplayer] FriendHubNotices 
 int config_live_friend_status(void);          // [Multiplayer] FriendStatus: FRIEND_STATUS_* (net/ldn.c, hle/presence.c)
 int config_live_sync_small_monsters(void);  // [Multiplayer] SyncSmallMonsters (net/emsync.c)
 int config_live_allow_live_join(void);      // [Multiplayer] AllowLiveJoin (XTH live join: net/quest_*, hle/quest_*)
+int config_live_late_join(void);         // [Multiplayer] LateJoin (hle/latejoin.c)
 int config_live_lag_compensation(void);  // [Multiplayer] LagCompensation (net/hitsync.c)
 int config_live_accept_modded_damage(void); // [Multiplayer] AcceptModdedDamage (net/hitsync.c)
 int config_live_autokick(void);          // [Multiplayer] AutokickCheaters (net/hitsync.c)
+int config_live_room_type(void);         // [Multiplayer] RoomType: ROOM_SETTING_* (net/ldn.c)
 int config_live_save_backups(void);     // [Save Backups] BackupsKept while Backups is on, else 0 (services/fs.c)
 int config_live_bonus_content(void);    // [Bonus Content] BonusContent: each time the game opens a save (services/bonus.c)
 int config_live_discord(void);         // [Discord] RichPresence
@@ -432,6 +472,7 @@ int config_live_touch_icon_set(void);  // [Touch] IconSet
 int config_live_touch_look(void);      // [Touch] Look
 int config_live_touch_opacity(void);   // [Touch] Opacity (%)
 int config_live_touch_floating_left(void);  // [Touch] FloatingLeftStick
+float config_live_touch_camera_speed(void);  // [Touch] CameraSpeed
 // [Touch] Combo1..6 (any thread): the parsed BTN_* mask and the trimmed custom display name ("" none). i outside 0..5,
 // an empty or invalid combination: mask 0 and name "".
 void config_live_touch_combo(int i, uint32_t *mask, char *name, size_t name_size);

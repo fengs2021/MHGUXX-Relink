@@ -62,6 +62,7 @@ con Vulkan para el renderizado. **HarmonyOS PC (2in1 / x86_64) es compatible**: 
 | **Servidores hub federados** | El servidor de salas incluye la implementación original en Go y tres implementaciones federadas **MHGF v3** (Go, Python y Rust) para enlazar salas entre servidores con TLS, anuncios firmados y conexiones directas o por relé: [server/README.md](server/README.md), [docs/FEDERATION.md](docs/FEDERATION.md) |
 | **Opciones multijugador** | Monstruos pequeños sincronizados entre jugadores, vida de los monstruos ajustable según el número de jugadores, misiones de la Aldea jugables en las Salas multijugador, misiones Urgentes y de Desviante que cuentan para todos. **Unirse a una misión en curso** (adaptado de XTH): los jugadores que ya están juntos en una sala pueden unirse a una misión ya en curso desde la página de ajustes de Red (ver [docs/MIDJOIN.md](docs/MIDJOIN.md)) |
 | **Comodidades** | Avanzar rápido las escenas que no se pueden saltar con A, un menú de ajustes de PC dentro del juego (F1 o `Plus`+`Minus`), Discord Rich Presence |
+| **Unirse tarde (Late join)** | Experimental: a las misiones de una sala se puede unir uno después de que su anfitrión haya partido, si todos los cazadores de la misión tienen la opción activada (los jugadores de emulador en una sala de juego cruzado necesitan el [plugin Late Join](https://github.com/Huss3A/MHGU-LateJoin)). El tablón de misiones indica cuáles se pueden unir. |
 | **Compensación de latencia** | Correcciones de red y un netcode mejorado, parecido al de los Monster Hunter más recientes |
 | **Controladores personalizados (Android)** | La pestaña Android de los ajustes ejecuta el juego con un controlador Vulkan que tú aportes (una compilación de Mesa Turnip, por ejemplo): carpeta `drivers/`, importación de `.zip` y controlador del sistema si no eliges ninguno. Detalles: [docs/CUSTOM-DRIVERS.md](docs/CUSTOM-DRIVERS.md) |
 | **Mods** | Casi todos los mods que funcionan en emuladores también funcionan aquí. ¡Y admite plugins de Forge de forma nativa ([Mods](#mods))! |
@@ -71,7 +72,7 @@ con Vulkan para el renderizado. **HarmonyOS PC (2in1 / x86_64) es compatible**: 
 
 ## Requisitos
 
-- SO: Windows 10/11 de 64 bits, o Linux de 64 bits con glibc 2.39 o más reciente. Se sabe que estas distribuciones de Linux funcionan (se necesita Vulkan):
+- SO: Windows 7 o superior de 64 bits, o Linux de 64 bits con glibc 2.39 o más reciente. Se sabe que estas distribuciones de Linux funcionan (se necesita Vulkan):
     - Ubuntu 24.04
     - Linux Mint 22
     - Debian 13
@@ -381,6 +382,7 @@ Estos necesitan un servidor de salas que los conozca (el predeterminado lo hace)
   salas actualizado).
 - **Discord**: con Rich Presence activado, tus amigos de Discord pueden usar "Unirse" en tu perfil mientras estás en una
   sala con sitio libre.
+- **Jugadores recientes**: `recent-players.txt` en la carpeta de partidas guardadas enumera los cazadores que conociste en las salas: la hora, su código de amigo y su nombre, con los más recientes al final. Sirve para volver a encontrar a alguien que se fue (o después de un cierre inesperado). Los jugadores en emulador y los que tienen **Solicitudes de amistad** desactivadas no aparecen. No publiques el archivo: contiene los códigos de amigo de otras personas.
 - Tu código de amigo y tu lista de amigos se guardan en la carpeta de guardado (`friends-id.bin`, `friends.txt`), no en
   `mhguxx-relink.ini`, así que compartir tus ajustes nunca los comparte. Conserva `friends-id.bin` cuando muevas tus
   partidas para mantener tu código de amigo.
@@ -589,7 +591,8 @@ datos del juego, así que primero necesitas los archivos del juego extraídos (v
      mingw-w64-ucrt-x86_64-clang mingw-w64-ucrt-x86_64-lld mingw-w64-ucrt-x86_64-pkgconf \
      mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-libusb mingw-w64-ucrt-x86_64-shaderc \
      mingw-w64-ucrt-x86_64-nasm mingw-w64-ucrt-x86_64-vulkan-headers mingw-w64-ucrt-x86_64-vulkan-loader \
-     mingw-w64-ucrt-x86_64-vulkan-memory-allocator
+     mingw-w64-ucrt-x86_64-vulkan-memory-allocator \
+     mingw-w64-ucrt-x86_64-opus
    ```
 
    FFmpeg (para los vídeos del juego) no se instala: la primera compilación descarga su código fuente y compila dentro
@@ -761,7 +764,7 @@ Windows:
 ```bash
 pacman -Syu --needed make git clang lld python rust cmake vulkan-headers vulkan-icd-loader nasm vulkan-swrast \
     libx11 libxcursor libxext libxfixes libxi libxrandr libxss libxtst wayland wayland-protocols libxkbcommon \
-    libdecor pipewire libpulse alsa-lib systemd-libs dbus libusb rust
+    libdecor pipewire libpulse alsa-lib systemd-libs dbus libusb rust opus
 mkdir -p /usr/local/include/vma && cp /mnt/c/msys64/ucrt64/include/vma/vk_mem_alloc.h /usr/local/include/vma/
 make -j16 B=build-linux O=obj-linux     # en el repositorio, bajo /mnt/c/...
 ```

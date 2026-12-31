@@ -26,7 +26,11 @@ local M = {
     KIND_ALIASES = { gs = 7, ls = 14, hbg = 11, lbg = 13, gl = 16, bow = 17, cb = 21 },
     -- Custom weapon row IDs allocate from this range unless data_id is explicit. Keep it stable across versions
     -- (save files store the piece ID); see docs/RUNTIME-MODS-REGISTRY.md "ID allocation".
-    WEAPON_ID_RANGE = { 0x7f00, 0x7fff },
+    -- Auto allocation for custom weapon pieces: 0x7f00..0xfffe (33,023 slots; the old range was 0x7f00..0x7fff).
+    -- 0xffff is accepted for explicit data_id/claim compatibility but never auto-allocated (guest/test sentinel convention).
+    -- Guest high-number IDs are u16 256..65535; 0x7f00..0xfffe stays inside that. Above ~0x9c3f it overlaps high ranges some
+    -- older mhgu-mods content packs reserve (40000+); the guest rejects duplicate registrations and explicit data_id wins.
+    WEAPON_ID_RANGE = { 0x7f00, 0xfffe },
 }
 
 local KINDS = {
@@ -45,11 +49,14 @@ local KINDS = {
     audio = { required = { "target_arc", "slots" } },
 }
 local registry = Registry.new({ kinds = KINDS, log = function(level, msg) rm.log(level, "mhgu: " .. msg) end })
--- P2.3 content catalog IDs: metadata kinds with global numeric IDs + cross-mod content_meta (auto range 0x7000..0x7fff;
--- explicit content_id 0x100..0xffff). `trait`/`effect` share the trait namespace.
+-- P2.3 content catalog IDs: metadata kinds with global numeric IDs + cross-mod content_meta. These are host catalog
+-- namespaces, not guest table IDs (see API 5.3.3/5.3.8), so U28a allows explicit content_id 0x100..0xffffffff (host
+-- claim range; custom 1..0xffffffff at the host API). The mhgu auto range stays 0x7000..0xffff (legacy u16 IDs, first
+-- numbers unchanged); IDs above 0xffff must be explicit. `trait`/`effect` share the trait namespace.
 local METADATA_ID_KIND = { item = "item", equipment = "equipment", effect = "trait", trait = "trait",
     monster = "monster", quest = "quest", map = "map", recipe = "recipe" }
-local METADATA_AUTO_RANGE = { 0x7000, 0x7fff }
+M.METADATA_AUTO_RANGE = { 0x7000, 0xffff }
+local METADATA_AUTO_RANGE = M.METADATA_AUTO_RANGE
 M.registry = registry
 
 local finalized = false
@@ -616,8 +623,8 @@ local function validate_extras(entry)
     local def = entry.def
     if METADATA_ID_KIND[entry.kind] then validate_meta_fields(entry, def) end
     if METADATA_ID_KIND[entry.kind] and def.content_id ~= nil then
-        if not is_num(def.content_id) or def.content_id < 0x100 or def.content_id > 0xffff then
-            perr("%s: content_id must be 0x100..0xffff (0..255 are GU native IDs)", entry.id)
+        if not is_num(def.content_id) or def.content_id < 0x100 or def.content_id > 0xffffffff then
+            perr("%s: content_id must be 0x100..0xffffffff (0..255 are GU native IDs)", entry.id)
         else entry.values.want_content_id = math.floor(def.content_id) end
     end
     if entry.kind == "recipe" then

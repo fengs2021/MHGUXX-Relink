@@ -17,6 +17,7 @@
 #include "keymap.h"
 #include "modorder.h"
 #include "net/net.h"
+#include "voice.h"
 #include "imgui_internal.h"
 #include <SDL3/SDL.h>
 #include <algorithm>
@@ -86,6 +87,7 @@ static void open_cloud() {
 #endif
 
 namespace {
+struct { const char *(*blocked)(void); bool (*request)(void); int (*status)(int *, int *, int *); } reload_api;
 enum class View { Main, Keyboard, CloseChanges, Exit, Restart, Reset, Move, Conflicts, ForgeMods, RmList, RmSettings, RmMods, KeyCapture, Keybinds, Actions, Changelog, OfflineFriends, PadPick, KeepScreens };
 enum class Command { None, Save };
 struct Row {
@@ -345,13 +347,35 @@ bool mods_dirty() { return !same_mods(mods.draft, mods.saved); }
 // The Cheats tab: each cheat on or off (cheats.h), applied while the game runs when the settings are saved
 struct Cheats {
     std::vector<char> draft, saved;
+    std::vector<std::string> ids;  // file and name: what an index means after the list was read again
+    unsigned version = 0;
 } cheat_tab;
 bool cheats_dirty() { return cheat_tab.draft != cheat_tab.saved; }
+std::string cheat_id(int i) { return std::string(cheats_file(i)) + '\t' + cheats_name(i); }
 void load_cheats() {
     cheat_tab.draft.assign(cheats_count(), 0);
     for (int i = 0; i < cheats_count(); ++i)
         cheat_tab.draft[i] = cheats_on(i);
     cheat_tab.saved = cheat_tab.draft;
+    cheat_tab.ids.clear();
+    for (int i = 0; i < cheats_count(); ++i)
+        cheat_tab.ids.push_back(cheat_id(i));
+    cheat_tab.version = cheats_version();
+}
+// The list was read again with the menu open (Reload mods): the tab follows, with its unsaved changes
+void follow_cheats() {
+    if (cheat_tab.version == cheats_version())
+        return;
+    Cheats old = cheat_tab;
+    load_cheats();
+    for (size_t i = 0; i < cheat_tab.ids.size(); ++i)
+        for (size_t j = 0; j < old.ids.size(); ++j)
+            if (old.ids[j] == cheat_tab.ids[i]) {
+                if (old.draft[j] != old.saved[j])
+                    cheat_tab.draft[i] = old.draft[j];
+                old.ids[j].clear();  // (two of one name: in order, as cheats_rescan pairs them)
+                break;
+            }
 }
 bool mods_restart() { return !same_mods(mods.saved, mods.boot); }
 void load_mods() {
@@ -507,6 +531,7 @@ bool equal(const Config &a, const Config &b) {
     SAME(render_w);
     SAME(render_h);
     SAME(fps);
+    SAME(background_fps);
     SAME(fsr);
     SAME(accel_preset);
     SAME(upscaler_method);
@@ -521,6 +546,8 @@ bool equal(const Config &a, const Config &b) {
     SAME(jit);
     SAME(draw_distance);
     SAME(aniso);
+    SAME(texture_dump);
+    SAME(texture_pack);
     SAME(smooth_gradients);
     SAME(fix_kerning);
     SAME(fix_walk_cycle);
@@ -557,6 +584,7 @@ bool equal(const Config &a, const Config &b) {
     SAME(sync_small_monsters);
     SAME(allow_live_join);
     SAME(lag_compensation);
+    SAME(late_join);
     SAME(accept_modded_damage);
     SAME(ldn_direct);
     SAME(ldn_autokick);
@@ -583,6 +611,7 @@ bool equal(const Config &a, const Config &b) {
     SAME(mouse_capture);
     SAME(menu_mouse);
     SAME(mouse_input);
+    SAME(hybrid_input);
     SAME(lock_on);
     SAME(persistent_lock_on);
     SAME(aspect_ratio);
@@ -590,8 +619,15 @@ bool equal(const Config &a, const Config &b) {
     SAME(ui_anchor);
     SAME(background_input);
     SAME(combo_window);
+    SAME(gyro);
+    SAME(game_buttons);
     SAME(volume);
     SAME(mute_in_background);
+    SAME(voice_mode);
+    SAME(talk_button);
+    SAME(mic_volume);
+    SAME(noise_suppression);
+    SAME(voice_volume);
     SAME(audio_output);
     SAME(button_icons);
     SAME(menu_theme);
@@ -628,7 +664,9 @@ bool equal(const Config &a, const Config &b) {
     SAME(touch_look);
     SAME(touch_opacity);
     SAME(touch_floating_left);
+    SAME(touch_camera_speed);
     SAME(updates);
+    SAME(update_notice);
     SAME(hp.village);
     SAME(hp.quests);
 #undef SAME
@@ -1367,8 +1405,8 @@ const char *const bind_titles[BINDS] = {"Move forward", "Move back", "Move left"
                                         "Y", "L", "R", "ZL", "ZR", "Plus", "Minus", "D-pad up", "D-pad down",
                                         "D-pad left", "D-pad right", "Left stick click", "Right stick click",
                                         "Item left", "Item right"};
-const int CAPTURE_CHAT = -1, CAPTURE_PAUSE = -2, CAPTURE_FORGE = -3;  // (s.capture_bind: the chat key, the pause key,
-                                                                      // the Forge menu's key)
+const int CAPTURE_CHAT = -1, CAPTURE_PAUSE = -2, CAPTURE_FORGE = -3, CAPTURE_TALK = -4;  // (s.capture_bind: the chat
+                                                                                           // key, pause, Forge, push-to-talk)
 // What else a key (or KEY_MOUSE + a mouse button) does: one of the recomp's own keys (keymap.h), a keybind other than
 // skip, the chat key, the pause key or the Forge menu's key (but skip's own: CAPTURE_*); nullptr: nothing
 const char *key_use(int code, int skip) {
@@ -1384,6 +1422,8 @@ const char *key_use(int code, int skip) {
         return tr("Pause/Suspend");
     if (skip != CAPTURE_FORGE && code == (int)SDL_GetScancodeFromName(s.draft.forge_key))
         return tr("Forge menu");
+    if (skip != CAPTURE_TALK && s.draft.voice_mode == 2 && code == (int)SDL_GetScancodeFromName(s.draft.talk_key))
+        return tr("Talk key");
     return nullptr;
 }
 // Choosing a key: for a keybind (BIND_*, add: its second key), the chat key, the pause key or the Forge menu's key
@@ -1471,6 +1511,21 @@ void chat_key_row(std::vector<Row> &rows) {
         r.warn = true;
     }
     r.activate = []() { capture(CAPTURE_CHAT, false); };
+    rows.push_back(std::move(r));
+}
+// Push-to-talk's key; red when something else already uses it
+void talk_key_row(std::vector<Row> &rows) {
+    Row r;
+    r.id = "voice.key";
+    r.title = tr("Talk key");
+    keyed(r, ini("TalkKey"));
+    SDL_Scancode key = SDL_GetScancodeFromName(s.draft.talk_key);
+    r.value = key != SDL_SCANCODE_UNKNOWN ? s.draft.talk_key : tr("None");
+    if (const char *use = key != SDL_SCANCODE_UNKNOWN ? key_use((int)key, CAPTURE_TALK) : nullptr) {
+        r.value += std::string(" (") + tr("in use:") + " " + use + ")";
+        r.warn = true;
+    }
+    r.activate = []() { capture(CAPTURE_TALK, false); };
     rows.push_back(std::move(r));
 }
 // Pause/Suspend's key (runtime/pause.h); red when something else already uses it
@@ -1888,6 +1943,8 @@ const char *action_note(int id) {
         return "With Crouch bound, or Dodge and Interact on one input, Dodge works only while moving when the weapon is away (the roll); weapon B-actions with the weapon out are as before.";
     case ACT_INTERACT:
         return "May share an input with Dodge: standing still it only interacts, moving it rolls. Never share it with Crouch.";
+    case ACT_SHEATHE_RUN:
+        return "With the weapon out it puts it away, with the weapon away it runs, as in the later games. In Valor Style the sheathe's stance is held for as long as the button is: let go to put the weapon away. If it takes the button of the weapon action (guard, charge, aim), give that one another.";
     case ACT_ITEMBAR_RIGHT:
     case ACT_ITEMBAR_LEFT:
         return "While L is held and the item bar is open, A (next) and Y (previous) scroll the bar and do nothing else: only these two count then, whatever the other actions are bound to.";
@@ -2647,11 +2704,14 @@ void reset_section() {
         c.show_battery = f.show_battery;
         c.show_temperature = f.show_temperature;
         c.fps = f.fps;
+        c.background_fps = f.background_fps;
         c.vsync = f.vsync;
         c.shader_prewarm = f.shader_prewarm;
         c.jit = f.jit;
         c.draw_distance = f.draw_distance;
         c.aniso = f.aniso;
+        c.texture_dump = f.texture_dump;
+        c.texture_pack = f.texture_pack;
         c.smooth_gradients = f.smooth_gradients;
         c.fix_kerning = f.fix_kerning;
         c.fix_walk_cycle = f.fix_walk_cycle;
@@ -2680,6 +2740,12 @@ void reset_section() {
         c.fxaa_mode = f.fxaa_mode;
         c.volume = f.volume;
         c.mute_in_background = f.mute_in_background;
+        c.voice_mode = f.voice_mode;
+        SDL_strlcpy(c.talk_key, f.talk_key, sizeof c.talk_key);
+        c.talk_button = f.talk_button;
+        c.mic_volume = f.mic_volume;
+        c.noise_suppression = f.noise_suppression;
+        c.voice_volume = f.voice_volume;
         c.audio_output = f.audio_output;
         SDL_strlcpy(c.audio_device, f.audio_device, sizeof c.audio_device);
         break;
@@ -2695,6 +2761,8 @@ void reset_section() {
         c.menu_chord = f.menu_chord;
         c.title_back_exit = f.title_back_exit;
         c.combo_window = f.combo_window;
+        c.gyro = f.gyro;
+        c.game_buttons = f.game_buttons;
         c.mouse_sensitivity = f.mouse_sensitivity;
         c.mouse_sensitivity_y = f.mouse_sensitivity_y;
         c.mouse_invert_y = f.mouse_invert_y;
@@ -2702,6 +2770,7 @@ void reset_section() {
         c.mouse_capture = f.mouse_capture;
         c.menu_mouse = f.menu_mouse;
         c.mouse_input = f.mouse_input;
+        c.hybrid_input = f.hybrid_input;
         c.lock_on = f.lock_on;
         c.persistent_lock_on = f.persistent_lock_on;
         SDL_strlcpy(c.chat_key, f.chat_key, sizeof c.chat_key);
@@ -2738,6 +2807,7 @@ void reset_section() {
     case MISC_PAGE:
         c.sync_small_monsters = f.sync_small_monsters;
         c.lag_compensation = f.lag_compensation;
+        c.late_join = f.late_join;
         c.accept_modded_damage = f.accept_modded_damage;
         c.village_in_hub = f.village_in_hub;
         c.quest_hold_send = f.quest_hold_send;
@@ -2764,6 +2834,7 @@ void reset_section() {
         c.touch_look = f.touch_look;
         c.touch_opacity = f.touch_opacity;
         c.touch_floating_left = f.touch_floating_left;
+        c.touch_camera_speed = f.touch_camera_speed;
         memcpy(c.touch_combo, f.touch_combo, sizeof c.touch_combo);
         memcpy(c.touch_combo_name, f.touch_combo_name, sizeof c.touch_combo_name);
         memcpy(c.touch_combo_pad, f.touch_combo_pad, sizeof c.touch_combo_pad);
@@ -2802,6 +2873,7 @@ void reset_section() {
         c.button_icons = f.button_icons;
         c.confirm_exit = f.confirm_exit;
         c.updates = f.updates;
+        c.update_notice = f.update_notice;
         c.bonus_content = f.bonus_content;
         break;
     }
@@ -2894,6 +2966,7 @@ void add_cheat() {
                  for (int i = before; i < cheats_count(); ++i) {  // (on, and running from the next frame)
                      cheat_tab.draft.push_back(1);
                      cheat_tab.saved.push_back(1);
+                     cheat_tab.ids.push_back(cheat_id(i));
                  }
                  return true;
              }, Editor::Paste);
@@ -3036,6 +3109,24 @@ void forge_mods_rows(std::vector<Row> &r) {
             }
         mods.scan.reset();
     });
+    if (reload_api.status) {
+        int reloaded = 0, failed = 0, restart_only = 0;
+        int reload = reload_api.status(&reloaded, &failed, &restart_only);
+        const char *blocked = reload_api.blocked();
+        action(r, "mods.reload", tr("Reload mods"), []() {
+            s.error.clear();
+            if (reload_api.request())
+                return;
+            const char *why = reload_api.blocked();
+            s.error = tr(why ? why : "Could not start the reload. Try again.");
+        }, !blocked && reload != FORGE_RELOAD_PENDING);
+        r.back().help = blocked ? tr(blocked) : tr("For mod makers: reads the running mods' files, code patches and Forge plugins again without a restart. A changed file shows once its screen or area loads again. Some patches and plugins still need a restart (log.txt says which and why). If the game is paused, resume it.");
+        if (reload == FORGE_RELOAD_PENDING)
+            action(r, "mods.reload.status", tr("Reloading mods..."), []() {}, false);
+        else if (reload == FORGE_RELOAD_COMPLETE)
+            action(r, "mods.reload.status", fmt("%d reloaded, %d failed, %d need a restart", reloaded, failed, restart_only),
+                   []() {}, false);
+    }
     // Forge's menu (its plugins' settings) opens with a key ([Controls] ForgeMenuKey): with a controller alone (an
     // Android TV box) this row is the way in. It opens over this menu, which waits under it; closing it comes back here (runtime/overlay.cpp).
     header(r, "mods.forge.header", tr("Forge plugins"));
@@ -3395,6 +3486,54 @@ std::vector<Row> main_rows() {
                        ini("Device"));
             r.back().help = tr("Where the game's sound plays. Default follows the system's default device, also when it changes while the game runs. A device chosen here is always used: while it is unplugged there is no sound, and it comes back when the device does.");
         }
+        header(r, "voice.header", tr("Voice chat"));
+        add_choice(r, "voice.mode", "Voice chat", c.voice_mode, {tr("Off"), tr("Always"), tr("Push to talk")},
+                   [](int v) { c.voice_mode = v; }, ini("VoiceChat"));
+        if (c.voice_mode == 2) {
+            talk_key_row(r);
+            add_choice(r, "voice.button", "Talk button", c.talk_button,
+                       {tr("None"), tr("Share / Capture"), "Paddle 1", "Paddle 2", "Paddle 3", "Paddle 4", tr("Touchpad"),
+                        tr("Back / View"), tr("Left stick click"), tr("Right stick click")},
+                       [](int v) { c.talk_button = v; }, ini("TalkButton"));
+        }
+        number(r, "voice.mic", "Mic volume (%)", &c.mic_volume, 0, 100, 5, ini("MicVolume"));
+        add_bool(r, "voice.noise", "Noise suppression", &c.noise_suppression, ini("NoiseSuppression"));
+        r.back().help = tr("Takes fans, keyboards and the room's noise out of your microphone before it is sent. Hear it with the microphone test.");
+        number(r, "voice.volume", "Voice volume (%)", &c.voice_volume, 0, 100, 5, ini("VoiceVolume"));
+        {  // what the microphone hears, packed and unpacked as it will be sent, back at once; its level as a bar
+            Row t;
+            t.id = "voice.test";
+            t.title = tr("Mic test");
+            t.help = tr("Plays back what your microphone hears, as the other players will hear it, with its level. Confirm again to stop; closing the menu stops it too.");
+            if (voice_test_on()) {
+                voice_preview(c.mic_volume, c.voice_volume);
+                int bars = (int)(voice_mic_level() * 12.0f + 0.5f);
+                if (bars > 12) bars = 12;
+                t.value = std::string(tr("On")) + "  " + std::string((size_t)bars, '|') + std::string((size_t)(12 - bars), '.');
+            } else {
+                t.value = *voice_error() ? tr(voice_error()) : tr("Off");
+                t.warn = *voice_error() != 0;
+            }
+            t.activate = []() { voice_test(!voice_test_on()); };
+            r.push_back(std::move(t));
+        }
+        {  // the other players now in the network: each one's volume here (or muted), until the game closes
+            uint32_t ips[8];
+            char names[8][33];
+            int n = ldn_players(ips, names, 8);
+            static const int steps[] = {0, 25, 50, 75, 100, 150, 200};
+            for (int i = 0; i < n; i++) {
+                int now = voice_player_volume(ips[i]), sel = 4;
+                for (int k = 0; k < (int)(sizeof steps / sizeof *steps); k++)
+                    if (steps[k] == now) sel = k;
+                std::vector<std::string> names_k;
+                for (int st : steps) names_k.push_back(st ? std::to_string(st) + "%" : std::string(tr("Muted")));
+                uint32_t ip = ips[i];
+                add_choice(r, ("voice.player." + std::to_string(ip)).c_str(), names[i][0] ? names[i] : "?", sel, names_k,
+                           [ip](int v) { voice_set_player_volume(ip, steps[v]); }, nullptr);
+                r.back().help = tr("This player's voice, in this game only (until it closes).");
+            }
+        }
         header(r, "graphics.header", tr("Graphics"));
         add_bool(r, "show.fps", "FPS counter", &c.show_fps, ini("ShowFPS"));
         if (phone_ui()) r.back().help = std::string(tr("Move")) + ": " + tr("Touch") + " > " + tr("Customize layout");
@@ -3427,6 +3566,8 @@ std::vector<Row> main_rows() {
                     focus("choice." + std::to_string(-1 - now));
             };
         }
+        number(r, "bgfps", "Background FPS", &c.background_fps, 0, 240, 10, ini("BackgroundFPS"));
+        r.back().help = tr("Frame rate limit while another window has focus, so the graphics card is left for it. 0: the same as the frame rate limit.");
         add_choice(r, "vsync", "VSync", c.vsync, {tr("Off"), tr("Low latency"), tr("Smooth")},
                    [](int v) { c.vsync = v; }, ini("VSync"));
         add_bool(r, "prewarm", "Shader prewarm", &c.shader_prewarm, ini("ShaderPrewarm"));
@@ -3472,6 +3613,11 @@ std::vector<Row> main_rows() {
                    : c.aniso >= 2 ? 1
                                   : 0,
                    {tr("Off"), "2x", "4x", "8x", "16x"}, [](int v) { c.aniso = 1 << v; }, ini("AnisotropicFiltering"));
+        add_bool(r, "texdump", "Dump textures", &c.texture_dump, ini("TextureDump"));
+        r.back().help = tr("Saves every texture the game loads to textures/dump/ as PNG, for making a high-resolution pack. Takes effect after a restart.");
+        add_choice(r, "texpack", "High-resolution textures", c.texture_pack, {tr("Auto"), tr("Off"), tr("Gear"), tr("All")},
+                   [](int v) { c.texture_pack = v; }, ini("TexturePack"));
+        r.back().help = tr("Loads upscaled pictures from textures/load/ (tools/texpack/upscale.py). Auto picks by the graphics card's memory; Gear replaces equipment, All also monsters. Takes effect after a restart.");
         add_bool(r, "smooth", "Smooth gradients", &c.smooth_gradients, ini("SmoothGradients"));
         add_bool(r, "kerning", "Fix kerning", &c.fix_kerning, ini("FixKerning"));
         add_bool(r, "walkcycle", "Smooth walk cycle", &c.fix_walk_cycle, ini("FixWalkCycle"));
@@ -3546,8 +3692,13 @@ std::vector<Row> main_rows() {
                (int)hi("CameraKeySpeed"), 5, ini("CameraKeySpeed"));
         add_bool(r, "background", "Background input", &c.background_input, ini("BackgroundInput"));
         add_bool(r, "kbm.prompts", "Keyboard button prompts", &c.kbm_prompts, ini("KeyboardPrompts"));
+        add_choice(r, "gamebuttons", "Game button prompts", c.game_buttons, {tr("Auto"), "Switch", "Xbox", "PlayStation", tr("Keyboard")},
+                   [](int v) { c.game_buttons = v; }, ini("GameButtons"));
+        r.back().help = tr("The controller pictures the game's prompts show: Switch, Xbox or PlayStation. Auto picks by the controller in use. Keyboard uses the keyboard and mouse prompts.");
         add_choice(r, "combo", "Combo input window", c.combo_window, {tr("Lenient"), tr("Strict")},
                    [](int v) { c.combo_window = v; }, ini("ComboInputWindow"));
+        add_bool(r, "gyro", "Motion sensors", &c.gyro, ini("Gyro"));
+        r.back().help = tr("The controller's gyro and accelerometer as the game's six-axis sensor, for mods. Off: always at rest.");
         number(r, "mouse", tr("Mouse sensitivity"), &c.mouse_sensitivity, lo("MouseSensitivity"), hi("MouseSensitivity"), .05f, ini("MouseSensitivity"));
         number(r, "mouse.y", tr("Vertical sensitivity"), &c.mouse_sensitivity_y, lo("MouseSensitivityY"), hi("MouseSensitivityY"), .05f, ini("MouseSensitivityY"));
         add_bool(r, "mouse.invert", "Invert mouse Y", &c.mouse_invert_y, ini("MouseInvertY"));
@@ -3556,6 +3707,7 @@ std::vector<Row> main_rows() {
                    [](int v) { c.mouse_capture = v; }, ini("MouseCapture"));
         add_bool(r, "mouse.menus", "Mouse in menus", &c.menu_mouse, ini("MenuMouse"));
         add_bool(r, "mouse.input", "Mouse input", &c.mouse_input, ini("MouseInput"));
+        add_bool(r, "mouse.hybrid", "Allow mouse when using controller", &c.hybrid_input, ini("HybridInput"));
         add_bool(r, "lock.on", "Lock-on", &c.lock_on, ini("LockOn"));
         r.back().help = tr("Tap the target icon to lock on, then tap again to switch monsters. Hold it for half a second, or click a controller's right stick, to toggle the lock. Off: the icon turns the camera to the monster once, as in the original game.");
         add_bool(r, "lock.persistent", "Persistent lock-on", &c.persistent_lock_on, ini("PersistentLockOn"));
@@ -3582,10 +3734,57 @@ std::vector<Row> main_rows() {
         add_bool(r, "direct", "Direct connections", &c.ldn_direct, ini("Direct"));
         r.back().help = tr("In an internet hub, your game and the host's send their packets straight to each other when both routers let them, for a lower ping; else through the hub server. The other player's game then sees your IP address. Off: always through the hub server.");
         add_bool(r, "autokick", "Autokick Cheaters (Experimental)", &c.ldn_autokick, ini("AutokickCheaters"));
-        add_bool(r, "livejoin.allow", "Allow joining ongoing quests", &c.allow_live_join, ini("AllowLiveJoin"));
-        r.back().help = tr("When off, you can't ask to join a quest in progress, and new hunters are refused when they ask to join yours. Hunters already in a quest keep playing as usual. Takes effect when saved.");
-        action(r, "livejoin.join", tr("Join an ongoing quest"), []() { quest_live_join_request(); }, c.allow_live_join != 0);
-        r.back().help = tr("Join a quest other hunters have already started, from the same hub: direct, hub server, Ryujinx and room networks work. Up to four hunters; with more than one joining, do it one at a time and wait for each to enter before clicking again.");
+        header(r, "join.header", tr("Joining ongoing quests"));
+        {
+            Row join;
+            join.id = "join.allow";
+            join.title = tr("Allow joining ongoing quests");
+            join.value = tr(c.late_join && c.allow_live_join ? "On" : "Off");
+            keyed(join, ini("LateJoin"));
+            join.adjust = [](int d) { s.draft.late_join = s.draft.allow_live_join = d > 0 ? 1 : 0; };
+            join.activate = []() {
+                int v = !(s.draft.late_join && s.draft.allow_live_join);
+                s.draft.late_join = s.draft.allow_live_join = v;
+            };
+            join.help = tr("Allow joining quests already in progress. Late Join uses the Quest Board and needs every hunter in the quest to have it; the F1 action is a fallback while the host is still in the quest. Off: neither path is allowed.");
+            r.push_back(std::move(join));
+        }
+        action(r, "livejoin.join", tr("Join an ongoing quest"), []() {
+            if (latejoin_open_quest()) {
+                int lang = config_language();
+                overlay_notice(settings_text(lang, "Late Join: Open"), settings_text(lang, "Join it from the Quest Board."));
+                return;
+            }
+            quest_live_join_request();
+        }, c.late_join && c.allow_live_join);
+        r.back().help = tr("Join a quest other hunters have already started, from the same hub: direct, hub server, Ryujinx and room networks work. If a quest is open for Late Join, use the Quest Board instead. Up to four hunters; with more than one joining, do it one at a time and wait for each to enter before clicking again.");
+        add_choice(r, "room.type", "Room type", c.room_type, {tr("Auto"), tr("No mods / assist only"), tr("Modded")},
+                   [](int v) { c.room_type = v; }, ini("RoomType"));
+        r.back().help = tr("The kind of hub you create. Auto marks it as Modded when this game has Forge mods, enabled cheat codes or Runtime Mods loaded, and as No mods / assist only otherwise. Choose No mods / assist only yourself when your mods only assist you and don't change gameplay for other hunters. Hub listings and joins say which kind a hub is; nobody is blocked from joining either kind. Takes effect at the next hub you create.");
+        header(r, "rooms.header", tr("Rooms in the last search"));
+        {
+            LdnFoundRoom rooms[24];
+            int nr = ldn_rooms_found(rooms, 24);
+            const char *list_help = tr("The hubs from the last search, in the order the game received them. Each row shows its host and marked room type. A vanilla player can join either kind; Modded hubs may use content your game doesn't have.");
+            if (!nr) {
+                Row none;
+                none.id = "rooms.none";
+                none.title = tr("No rooms found");
+                none.enabled = false;
+                none.help = list_help;
+                r.push_back(std::move(none));
+            }
+            for (int i = 0; i < nr; i++) {
+                Row rr;
+                rr.id = "rooms." + std::to_string(i);
+                rr.title = rooms[i].host[0] ? rooms[i].host : tr("Unnamed hunter");
+                rr.value = tr(rooms[i].kind == ROOM_KIND_MODDED     ? "Modded"
+                              : rooms[i].kind == ROOM_KIND_NO_MODS ? "No mods / assist only"
+                                                                    : "Unmarked");
+                rr.help = list_help;
+                r.push_back(std::move(rr));
+            }
+        }
         // (all of them take effect at the next start: config.c marks them restart)
         header(r, "crossplay.header", tr("Emulator Crossplay"));
         add_bool(r, "ryu.serve", "Host for Ryujinx players", &c.ldn_ryu_serve, ini("RyuServe"));
@@ -3761,6 +3960,8 @@ std::vector<Row> main_rows() {
         add_bool(r, "confirm.exit", "Confirm exit", &c.confirm_exit, ini("ConfirmExit"));
         add_choice(r, "updates", "Updates", c.updates, {tr("Ask"), tr("Auto"), tr("Off")},
                    [](int v) { c.updates = v; }, ini("Updates"));
+        add_bool(r, "update.notice", "Update notice in game", &c.update_notice, ini("UpdateNotice"));
+        r.back().help = tr("Shows a notice in game when a newer release is on GitHub. Nothing is downloaded or installed by the game.");
         if (!changelog().empty()) {
             action(r, "changelog", fmt("What's new in %s", MHGU_VERSION), []() { push(View::Changelog, "changelog.back"); });
             r.back().help = tr("This version's changes, from its release notes. The updater saved them when it installed this version.");
@@ -3807,6 +4008,8 @@ std::vector<Row> main_rows() {
         r.back().help = tr("How opaque the on-screen controls are: 30% (faint) to 100% (solid).");
         add_bool(r, "touch.floating_left", "Floating left stick", &c.touch_floating_left, ini("FloatingLeftStick"));
         r.back().help = tr("On: touch empty space on the left half of the screen to place the stick. Lift to hide it. Off: use its saved position.");
+        number(r, "touch.camera_speed", "Camera speed", &c.touch_camera_speed, 0.2f, 5.0f, 0.05f, ini("CameraSpeed"));
+        r.back().help = tr("How fast dragging the screen turns the hunt camera. 1 is about 90 degrees for a drag of the screen's height; lower is slower, higher is faster.");
         add_bool(r, "touch.hidewithcontroller", "Hide with controller", &c.touch_hide_with_controller,
                  ini("HideWithController"));
         r.back().help = tr("On: while a controller is connected, the on-screen controls are hidden and touch does nothing; they come back as soon as it disconnects. Off: the controls stay beside a controller. On by default on Android; Off on PC. Takes effect when Save is pressed.");
@@ -3861,7 +4064,7 @@ std::vector<Row> main_rows() {
         }
         action(r, "touch.edit", tr("Customize layout"), []() { touch_edit_begin(0.0f); },
                c.touch_enable || (phone_ui() && (c.show_fps || c.show_battery == BATTERY_ALONE || c.show_temperature != TEMP_OFF)));
-        r.back().help = tr("Opens the layout editor over the game: drag a control to move it, tap one to select it, and use the bar for size, hide, reset, done or cancel.");
+        r.back().help = tr("Opens the layout editor over the game: drag a control to move it, tap one to select it, and use the bar for size, hide, toggle mode, reset, done or cancel. A button in toggle mode holds down after one tap and releases after the next.");
         action(r, "touch.reset", tr("Reset layout"), []() { touch_layout_reset(0.0f); }, c.touch_enable);
         r.back().help = tr("Puts every touch control back at its default place and size and shows the hidden ones again. The saved layout is removed.");
         break;
@@ -4100,6 +4303,18 @@ bool bind_take(int key) {
         s.error = tr("That key can't be used.");
         return false;
     }
+    if (s.capture_bind == CAPTURE_TALK && key > 0) {
+        if (reserved) {
+            s.error = fmt("That key is the recomp's own (%s).", tr(reserved));
+            return false;
+        }
+        if (*name && strlen(name) < sizeof s.draft.talk_key && !strpbrk(name, ";#")) {
+            SDL_strlcpy(s.draft.talk_key, name, sizeof s.draft.talk_key);
+            return true;
+        }
+        s.error = tr("That key can't be used.");
+        return false;
+    }
     if (key > 0 && *name && strlen(name) < sizeof s.draft.chat_key && !strpbrk(name, ";#")) {
         SDL_strlcpy(s.draft.chat_key, name, sizeof s.draft.chat_key);
         return true;
@@ -4202,6 +4417,8 @@ std::vector<Row> rows_for_view(bool *open) {
                     s.draft.pause_key[0] = 0;
                 else if (s.capture_bind == CAPTURE_FORGE)
                     s.draft.forge_key[0] = 0;
+                else if (s.capture_bind == CAPTURE_TALK)
+                    s.draft.talk_key[0] = 0;
                 else
                     s.draft.chat_key[0] = 0;
                 pop();
@@ -4965,6 +5182,7 @@ bool settings_panel_wheel(int notches) {
 }
 // Ownership has to precede NewFrame: native cancel/windowing runs there.
 void settings_panel_before_frame(bool open) {
+    if (!open && voice_test_on()) voice_test(false);  // (the mic test: only while the menu shows it)
     if (!open && !request_exit.load())
         return;
 #ifdef MHGU_CLOUD_PC
@@ -5053,6 +5271,7 @@ void settings_panel(bool *open) {
         touch_scroll_delta.store(0.f, std::memory_order_relaxed);
         s.touch_scroll_end = 0;
     }
+    follow_cheats();  // (Reload mods read the cheats folder again: the tab follows by file and name)
 #ifdef MHGU_CLOUD_PC
     if (cloud_visible()) {
         cloud_draw(request_back.exchange(false) || pressed(ImGuiKey_GamepadFaceRight) || pressed(ImGuiKey_Escape));
@@ -5355,6 +5574,8 @@ void settings_panel(bool *open) {
                                          ? "Press the key for Pause/Suspend (Esc: cancel)"
                                      : s.view == View::KeyCapture && s.capture_bind == CAPTURE_FORGE
                                          ? "Press the key for the Forge menu (Esc: cancel)"
+                                     : s.view == View::KeyCapture && s.capture_bind == CAPTURE_TALK
+                                         ? "Press the key for push to talk (Esc: cancel)"
                                      : s.view == View::KeyCapture ? "Press the key for chat (Esc: cancel)"
                                                                   : "Unsaved changes");
         ImGui::TextWrapped("%s", title.c_str());
@@ -5578,4 +5799,8 @@ void settings_panel(bool *open) {
         publish_mod_grips({});
         s.editing = false;
     }
+}
+
+void settings_panel_mod_reload(const char *(*blocked)(void), bool (*request)(void), int (*status)(int *, int *, int *)) {
+    reload_api = {blocked, request, status};
 }

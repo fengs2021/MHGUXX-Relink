@@ -3,6 +3,7 @@
 // Host-only: dispatch/overlay/game symbols are small stubs below; no game files or generated code needed.
 #define _GNU_SOURCE
 #include <stdint.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,6 +14,7 @@
 #include <windows.h>
 #include <direct.h>
 #include <process.h>
+#include <io.h>
 #define unlink _unlink
 static void *guest_map(uintptr_t a, size_t n) { return VirtualAlloc((void *)a, n, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); }
 static int set_env(const char *k, const char *v) { return _putenv_s(k, v); }
@@ -34,6 +36,7 @@ static int set_env(const char *k, const char *v) { return setenv(k, v, 1); }
 #include "runtime_mod_scene.h"
 #include "nvn/scene_pass.h"
 #include "runtime_mod.h"
+#include "mod_handshake_host.h"
 #include <pthread.h>
 #include "runtime_mod_internal.h"
 #include "runtime_mod_wasm.h"
@@ -43,12 +46,25 @@ static int set_env(const char *k, const char *v) { return setenv(k, v, 1); }
 #include "mod_native_render.h"
 #include "runtime_render_hooks.h"
 #include "net/ldn_mod.h"
+#include "../updater/updater.h"  // sha256: independent mapping digest / content_hash recomputation in B1.2b tests
 extern int rm_native_panel_focus_v1(const struct RmHostApi *, int, int);
 extern int rm_native_guest_arena_stats(RmGuestArenaStats *);
 extern const RmInterfaceHeader *rm_native_query_interface(const RmInterfaceQuery *);
 
 static int checks, fails;
 #define CHECK(c) do { checks++; if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
+
+// Exercise the snapshot without allocating a socket. The address provider deliberately
+// retains the last IP when offline so a disconnect cannot leak the old address.
+static bool ldn_connected;
+static int ldn_compensation;
+static bool ldn_leave_on_read;
+static uint32_t fake_ldn_own_ip(void);
+static bool test_ldn_connected(void) { return ldn_connected; }
+static int test_ldn_compensation(void) { return ldn_compensation; }
+static const RmNetLdnOps status_ops = {
+    .own_ip = fake_ldn_own_ip, .net_up = test_ldn_connected, .lag_compensation = test_ldn_compensation,
+};
 
 // ---- test stubs for the real runtime (dispatch/hooks/overlay/game) ----
 Module g_modules[MAX_MODULES];
@@ -116,6 +132,8 @@ int romfs_list_at(const char *dir, int index, char *out, int outsz) {
 }
 // P4.3 romfs stub (the real one is runtime/romfs.c)
 const char *romfs_host_path(const char *rpath) {
+    if (rpath && (!strcmp(rpath, "nativeNX/arc/rtown/forge-content-c/port/v.arc") ||
+                  !strcmp(rpath, "nativeNX/arc/rtown/forge-content-c/port/a00.arc"))) return "town-archive";
     if (rpath && !strcmp(rpath, "nativeNX/romfs-test.txt")) return "obj/runtime-mod-test/romfs-test.txt";
     return NULL;
 }
@@ -135,6 +153,41 @@ uint32_t hle_try_alloc(uint32_t size) {
 static void *check_unrelated_thread(void *arg) {
     *(int *)arg = runtime_mods_native_crash() == NULL;
     return NULL;
+}
+// Full-frame raw-call fixture at game.item.effect (0x4FAFC4, i.e. base 0x200000 + 0x2FAFC4). Inputs: r0-r3, stack
+// words 0..11 at SP+0.. (args 4..15), VFP file (s0-s2 floats, d2 double, s32 round-trip, s63 marker), and an optional
+// 16-byte guest struct pointer in r2 (read [0],[1]; write output r0/r1 at [2],[3]). Outputs: 64-bit pair sum in
+// r0/r1, r2 = struct words + stack[11], r3 = stack[2]^stack[3]^stack[10], r12/fpscr from stack[4]/stack[5], VFP
+// results (s0 = sum of s0-s2, s3 = s1+s2, d2 = 2*d2, s32 inverted, s63 = 0xC0DE0000|stack[6]).
+static int g_fixture_runs;
+static void raw_fixture(Cpu *c) {
+    g_fixture_runs++;
+    uint32_t sp = c->r[13], st[12];
+    for (int i = 0; i < 12; i++)
+        st[i] = kernel_mapped(sp + 4u * (uint32_t)i, 4) ? LD32(sp + 4u * (uint32_t)i) : 0;
+    uint64_t pair_a = (uint64_t)c->r[0] | ((uint64_t)c->r[1] << 32);
+    uint64_t pair_b = (uint64_t)st[0] | ((uint64_t)st[1] << 32);
+    uint64_t sum = pair_a + pair_b;
+    float fsum = c->v.f[0] + c->v.f[1] + c->v.f[2];
+    double d2 = c->v.df[2] * 2.0;
+    uint32_t outp = c->r[2], in0 = 0, in1 = 0;
+    int have_struct = outp && kernel_mapped(outp, 16);
+    if (have_struct) { in0 = LD32(outp); in1 = LD32(outp + 4); }
+    uint32_t out_r0 = (uint32_t)sum, out_r1 = (uint32_t)(sum >> 32);
+    uint32_t out_r2 = in0 + in1 + st[11];
+    uint32_t out_r3 = st[2] ^ st[3] ^ st[10];
+    c->r[0] = out_r0;
+    c->r[1] = out_r1;
+    c->r[2] = out_r2;
+    c->r[3] = out_r3;
+    c->r[12] = 0x12120000u | (st[4] & 0xffffu);
+    c->fpscr = 0x03000000u | (st[5] & 0xffffu);
+    c->v.f[0] = fsum;
+    c->v.f[3] = c->v.f[1] + c->v.f[2];
+    c->v.df[2] = d2;
+    c->v.s[32] ^= 0xFFFFFFFFu;
+    c->v.s[63] = 0xC0DE0000u | (st[6] & 0xffffu);
+    if (have_struct) { ST32(outp + 8, out_r0); ST32(outp + 12, out_r1); }
 }
 static uint32_t nested_sp;
 static int g_interp_exec_runs;
@@ -160,7 +213,8 @@ GuestFn dispatch_lookup(uint32_t addr) {
     if (addr == 0x5DA8FCu || addr == 0x370968u || addr == 0x297DDCu || addr == 0x29DD40u ||
         addr == 0x267254u || addr == 0x3FF308u || addr == 0x33C208u || addr == 0x220000u ||
         addr == 0x220100u || addr == 0x220104u || addr == 0x220108u || addr == 0x22010cu || addr == 0x220110u || addr == 0x29D6F8u ||
-        addr == 0x760918u || addr == 0x76E6A8u || addr == 0x297DDCu || addr == 0xA94FF0u || addr == 0x71BED0u || addr == 0x4778ACu || addr == 0x477848u || addr == 0x4A26C8u) return dummy_fn;
+        addr == 0x760918u || addr == 0x76E6A8u || addr == 0x297DDCu || addr == 0xA94FF0u || addr == 0x71BED0u || addr == 0x4778ACu || addr == 0x477848u || addr == 0x4A26C8u ||
+        addr == 0x4FAFC4u) return dummy_fn;
     return NULL;
 }
 uint32_t fnhook_get(uint32_t addr) { return g_force_detour && addr == g_force_detour_addr ? g_force_detour : 0; }
@@ -191,7 +245,7 @@ void fnhook_call_original(Cpu *c, uint32_t addr) {
         uint32_t pend = LD32(0x1200D000u);
         ST32(0x1200D000u, 0);
         if (st && kernel_mapped(st + 0x370u, 4)) { uint32_t hp = LD32(st + 0x370u); ST32(st + 0x370u, hp > pend ? hp - pend : 0); }
-    }
+    } else if (addr == 0x4FAFC4u) raw_fixture(c);
     else c->r[0] = 0xABCDu;
 }
 static int test_nested_insn;
@@ -234,8 +288,28 @@ void rt_dispatch(Cpu *c) {
         c->v.f[0] = 6.0f;
     }
     else if (c->pc == 0x33C208u) runtime_mod_hook_enter(c, 0x33C208u);
+    else if (c->pc == 0x4FAFC4u) {
+        // Runtime Mods hooks in front of the original: when a hook/event is eligible runtime_mod_hook_enter runs the
+        // chain and its terminal calls fnhook_call_original (-> raw_fixture). With no hook/event here, run the
+        // function directly (as FN_ENTER would continue into the recompiled function).
+        int before = g_fixture_runs;
+        runtime_mod_hook_enter(c, 0x4FAFC4u);
+        if (g_fixture_runs == before) raw_fixture(c);
+    }
 }
 static Cpu *g_cur_cpu;
+int gu_town_call(Cpu *c, uint32_t slot, uint32_t retail, RmTownV1 *out) { return -1; }
+static uint32_t test_style_id, style_lookups;
+static int style_reenter;
+uint32_t gu_actor_style(Cpu *c, uint32_t actor) {
+    ++style_lookups;
+    if (style_reenter) {
+        style_reenter = 0;
+        runtime_mods_events_emit("host.frame", 0.016);
+        runtime_mods_events_drain();
+    }
+    return c && actor == 5 ? test_style_id : 0;
+}
 Cpu *kernel_current_cpu(void) { return g_cur_cpu; }
 static int g_interp_calls;
 int dispatch_interpret(uint32_t entry, uint32_t end) { (void)entry; (void)end; g_interp_calls++; return 1; }
@@ -249,6 +323,7 @@ void fnhook_rm_update(uint32_t addr) { (void)addr; }
 bool kernel_mapped(uint64_t addr, uint32_t size) {
     if (addr >= 0x10000000ull && (uint64_t)size <= 0x1000ull && addr + size <= 0x10001000ull) return true;
     if (addr >= 0x1a80000ull && addr + size <= 0x1aa0000ull) return true;  // (fake globals region: sPlayer/game control pointers)
+    if (addr >= 0x2320000ull && addr + size <= 0x2330000ull) return true; // sNetwork
     if (addr >= 0x12000000ull && addr + size <= 0x12020000ull) return true; // (fake heap: manager/player/record/GOT slot)
     if (addr >= 0xEFFF0000ull && addr + size <= 0xEFFF1000ull) return true; // (fake stack: replacement-dialog record copy)
     if (addr >= 0x460000ull && addr + size <= 0x470000ull) return true;    // (fake GOT region)
@@ -397,6 +472,41 @@ static Rows *diagnostic_rows(int language) {
     rows.n = 0;
     rm_ui_rows(RM_UI_PAGE_MANAGE, language, collect, &rows);
     return &rows;
+}
+
+// Capture stderr (Runtime Mods logs through rt_log/stderr) to a file under obj/runtime-mod-test, then restore it.
+static int g_cap_log_saved = -1;
+static int capture_log_begin(const char *path) {
+    fflush(stderr);
+#if defined(_WIN32)
+    g_cap_log_saved = _dup(_fileno(stderr));
+    FILE *f = freopen(path, "wb", stderr);
+#else
+    g_cap_log_saved = dup(fileno(stderr));
+    FILE *f = freopen(path, "wb", stderr);
+#endif
+    return g_cap_log_saved >= 0 && f != NULL;
+}
+static void capture_log_end(void) {
+    fflush(stderr);
+    if (g_cap_log_saved < 0) return;
+#if defined(_WIN32)
+    _dup2(g_cap_log_saved, _fileno(stderr));
+    _close(g_cap_log_saved);
+#else
+    dup2(g_cap_log_saved, fileno(stderr));
+    close(g_cap_log_saved);
+#endif
+    g_cap_log_saved = -1;
+}
+static int read_log_file(const char *path, char *out, size_t cap) {
+    if (cap) out[0] = 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    size_t n = fread(out, 1, cap - 1, f);
+    out[n] = 0;
+    fclose(f);
+    return (int)n;
 }
 
 // ---- fixture Lua ----
@@ -929,6 +1039,13 @@ static const char *LUA_UI_FONT =
     "rm.notify('ui-font', tostring(h) .. '/' .. tostring(h2) .. '/' .. tostring(e3 ~= nil))\n";
 
 static const char *LUA_NET_LDN =
+    "local s = assert(rm.net_ldn_status())\n"
+    "assert(s.connected and s.local_ip == '169.254.1.1' and s.lag_compensation)\n"
+    "rm.event('host.frame', function()\n"
+    "  local status, err = rm.net_ldn_status()\n"
+    "  if not status then assert(err) rm.notify('ldn', 'unbound') return end\n"
+    "  rm.notify('ldn', tostring(status.connected)..'/'..tostring(status.lag_compensation)..'/'..status.local_ip)\n"
+    "end)\n"
     "local h, e = rm.net_ldn_open(47350)\n"
     "if not h then error('net_ldn_open: ' .. tostring(e)) end\n"
     "local n = rm.net_ldn_send(h, 'hello')\n"
@@ -957,6 +1074,161 @@ static const char *LUA_CALL_POINT =
     "  local bad, berr = rm.call_point('no.such.point', {})\n"
     "  local many, merr = rm.call_point('game.model.draw', {1,2,3,4,5,6,7,8,9})\n"
     "  rm.notify('call-point', table.concat({tostring(r), tostring(e), tostring(r2), tostring(e2), tostring(bad), tostring(many)}, '/'))\n"
+    "end)\n";
+
+// Raw full-frame call fixture: full r/stack/VFP frame against the synthetic game.item.effect raw fixture, plus
+// original bypass of the registered BEFORE hook (direct and named call_point_raw).
+static const char *LUA_GUEST_RAW =
+    "local hook_count = 0\n"
+    "local h, e = rm.hook('game.item.effect', rm.BEFORE, 0, function(call)\n"
+    "  hook_count = hook_count + 1\n"
+    "  rm.call_set_arg(call, 0, rm.call_arg(call, 0) + 0x100)\n"
+    "end)\n"
+    "if not h then error(e) end\n"
+    "local function hex(v) return string.format('%x', v) end\n"
+    "local bad = 0\n"
+    "local function ck(c) if not c then bad = bad + 1 end end\n"
+    "local function check_res(res, hooked)\n"
+    "  ck(res.r[1] == (hooked and 0x111 or 0x11))\n"
+    "  ck(res.r[2] == 0x22 and res.r[3] == 0x30C and res.r[4] == 0x7B)\n"
+    "  ck(res.r12 == 0x12121005 and res.fpscr == 0x03000006)\n"
+    "  ck(res.v[1] == 0x40E00000 and res.v[4] == 0x40B00000 and res.v[5] == 0)\n"
+    "  ck(res.v[6] == 0x40308000 and res.v[33] == 0xEDCBA987 and res.v[64] == 0xC0DE0007)\n"
+    "end\n"
+    "rm.event('host.frame', function()\n"
+    "  local ptr, pe = rm.guest_alloc(16)\n"
+    "  if not ptr then error(pe) end\n"
+    "  rm.guest_write_u32(ptr, 0x100)\n"
+    "  rm.guest_write_u32(ptr + 4, 0x200)\n"
+    "  local f = { r = {1, 2, ptr, 4}, stack = {0x10,0x20,0x30,0x40,0x1005,0x06,0x07,0x08,0x09,0x0A,0x0B,0x0C},\n"
+    "    f = {1.5, 2.5, 3.0}, d = {[3] = 8.25}, v = {[33] = 0x12345678} }\n"
+    "  local a = rm.guest_call_raw(0x4FAFC4, f)\n"
+    "  local b = rm.call_point_raw('game.item.effect', f)\n"
+    "  local c = rm.call_point_raw('game.item.effect', f, {original=false})\n"
+    "  local d = rm.guest_call_raw(0x4FAFC4, f, {original=true})\n"
+    "  check_res(a, true)\n"
+    "  check_res(b, false)\n"
+    "  check_res(c, true)\n"
+    "  check_res(d, false)\n"
+    "  local function expect_err(res, err, pat)\n"
+    "    if not (res == nil and type(err) == 'string' and err:find(pat, 1, true) ~= nil) then bad = bad + 1; rm.log('error', 'raw err mismatch: '..tostring(err)) end\n"
+    "  end\n"
+    "  local e1, e1e = rm.guest_call_raw(0xDEADBEEF, f)\n"
+    "  expect_err(e1, e1e, 'not a recompiled function entry')\n"
+    "  local e2, e2e = rm.call_point_raw('no.such.point', f)\n"
+    "  expect_err(e2, e2e, 'unknown named point')\n"
+    "  local e3, e3e = rm.guest_call_raw(0x4FAFC4, {r = {1,2,3,4,5}})\n"
+    "  expect_err(e3, e3e, 'frame.r keys')\n"
+    "  local e4, e4e = rm.guest_call_raw(0x4FAFC4, 'nope')\n"
+    "  expect_err(e4, e4e, 'frame must be a table')\n"
+    "  local e5, e5e = rm.guest_call_raw(0x4FAFC4, f, 5)\n"
+    "  expect_err(e5, e5e, 'opts must be a table')\n"
+    "  local s1 = rm.guest_read_u32(ptr + 8)\n"
+    "  local s2 = rm.guest_read_u32(ptr + 12)\n"
+    "  rm.guest_free(ptr)\n"
+    "  ck(s1 == 0x11 and s2 == 0x22)\n"
+    "  ck(hook_count == 2)\n"
+    "  rm.notify('guest-raw', table.concat({'bad='..bad, hex(a.r[1]), hex(b.r[1]), hex(a.r12), hex(b.fpscr), hex(a.v[1]),\n"
+    "    hex(a.v[4]), hex(a.v[6]), hex(a.v[33]), hex(a.v[64]), tostring(s1), tostring(s2), tostring(hook_count)}, '/'))\n"
+    "end)\n";
+
+// P1 extended hook call frame: stack argument indexes >= 8 (mapped-checked), VFP raw words, r1-r3 results,
+// repeated call_next caching and phase rules, plus original bypass via raw call.
+static const char *LUA_FRAME_HOOK =
+    "local checks, bad = 0, 0\n"
+    "local function ck(c) checks = checks + 1; if not c then bad = bad + 1; rm.log('error', 'frame ck failed #'..checks) end end\n"
+    "local function err_has(res, err, pat) return res == nil and type(err) == 'string' and err:find(pat, 1, true) ~= nil end\n"
+    "local hh, he = rm.hook('game.hit', rm.BEFORE, 0, function(call)\n"
+    "  ck(rm.call_arg(call, 8) == 0xABCD1234)\n"
+    "  ck(rm.call_set_arg(call, 9, 0x55) == true)\n"
+    "  ck(rm.call_arg(call, 9) == 0x55)\n"
+    "  local v, e = rm.call_arg(call, 1028)\n"
+    "  ck(err_has(v, e, 'not mapped'))\n"
+    "  local s, se = rm.call_set_arg(call, 1028, 1)\n"
+    "  ck(err_has(s, se, 'not mapped'))\n"
+    "  local o, oe = rm.call_arg(call, 5000)\n"
+    "  ck(err_has(o, oe, 'out of range'))\n"
+    "  ck(rm.call_arg(call, 7) ~= nil)\n"
+    "end)\n"
+    "if not hh then error(he) end\n"
+    "local h1, e1 = rm.hook('game.item.effect', rm.BEFORE, 10, function(call)\n"
+    "  ck(rm.call_arg(call, 4) == 0x10)\n"
+    "  ck(rm.call_arg(call, 10) == 0x07)\n"
+    "  ck(rm.call_arg(call, 14) == 0x0B)\n"
+    "  ck(rm.call_arg(call, 15) == 0x0C)\n"
+    "  ck(rm.call_arg_vfp(call, 0) == 0x3FC00000)\n"
+    "  ck(rm.call_arg_vfp(call, 1) == 0x40200000)\n"
+    "  ck(rm.call_arg_vfp(call, 2) == 0x40400000)\n"
+    "  ck(rm.call_arg_vfp(call, 63) == 0)\n"
+    "  local rv, rve = rm.call_result_vfp(call, 0)\n"
+    "  ck(err_has(rv, rve, 'not accessible'))\n"
+    "  ck(rm.call_set_arg(call, 8, 0x2005) == true)\n"
+    "  ck(rm.call_set_arg(call, 14, 0x0C) == true)\n"
+    "  ck(rm.call_set_arg_vfp(call, 2, 0x40800000) == true)\n"
+    "  local iv, ie = rm.call_arg_vfp(call, 64)\n"
+    "  ck(err_has(iv, ie, 'range'))\n"
+    "  local ov, oe = rm.call_arg(call, 5000)\n"
+    "  ck(err_has(ov, oe, 'out of range'))\n"
+    "end)\n"
+    "if not h1 then error(e1) end\n"
+    "local h2, e2 = rm.hook('game.item.effect', rm.AROUND, 10, function(call)\n"
+    "  ck(rm.call_arg_vfp(call, 0) == 0x3FC00000)\n"
+    "  ck(rm.call_set_result_vfp(call, 0, 0x12345678) == true)\n"
+    "  rm.call_next(call)\n"
+    "  ck(rm.call_result(call, 0) == 0x11)\n"
+    "  ck(rm.call_result(call, 1) == 0x22)\n"
+    "  ck(rm.call_result(call, 2) == 0x30C)\n"
+    "  ck(rm.call_result(call, 3) == 0x7C)\n"
+    "  ck(rm.call_result_vfp(call, 0) == 0x40D00000)\n"
+    "  ck(rm.call_result_vfp(call, 3) == 0x40D00000)\n"
+    "  ck(rm.call_result_vfp(call, 4) == 0x00000000)\n"
+    "  ck(rm.call_result_vfp(call, 5) == 0x40308000)\n"
+    "  ck(rm.call_result_vfp(call, 32) == 0xEDCBA987)\n"
+    "  ck(rm.call_result_vfp(call, 63) == 0xC0DE0007)\n"
+    "  local av, ae = rm.call_arg_vfp(call, 0)\n"
+    "  ck(err_has(av, ae, 'not live'))\n"
+    "  ck(rm.call_set_result(call, 0x122, 1) == true)\n"
+    "  ck(rm.call_set_result(call, 0x130C, 2) == true)\n"
+    "  ck(rm.call_set_result(call, 0x1007C, 3) == true)\n"
+    "  ck(rm.call_set_result_vfp(call, 0, 0x40900000) == true)\n"
+    "  ck(rm.call_set_result_vfp(call, 63, 0xCAFEBABE) == true)\n"
+    "  ck(rm.call_next(call) == nil)\n"
+    "  ck(rm.call_result(call, 0) == 0x11)\n"
+    "  ck(rm.call_result(call, 1) == 0x22)\n"
+    "  ck(rm.call_result(call, 2) == 0x30C)\n"
+    "  ck(rm.call_result(call, 3) == 0x7C)\n"
+    "  ck(rm.call_result_vfp(call, 0) == 0x40D00000)\n"
+    "  ck(rm.call_result_vfp(call, 63) == 0xCAFEBABE)\n"
+    "  ck(rm.call_set_result(call, 0x122, 1) == true)\n"
+    "  ck(rm.call_set_result(call, 0x130C, 2) == true)\n"
+    "  ck(rm.call_set_result(call, 0x1007C, 3) == true)\n"
+    "  ck(rm.call_set_result_vfp(call, 0, 0x40900000) == true)\n"
+    "end)\n"
+    "if not h2 then error(e2) end\n"
+    "local h3, e3 = rm.hook('game.item.effect', rm.AFTER, 10, function(call)\n"
+    "  local av, ae = rm.call_arg_vfp(call, 0)\n"
+    "  ck(err_has(av, ae, 'not live'))\n"
+    "  ck(rm.call_result(call, 0) == 0x11)\n"
+    "  ck(rm.call_result(call, 1) == 0x122)\n"
+    "  ck(rm.call_result(call, 2) == 0x130C)\n"
+    "  ck(rm.call_result(call, 3) == 0x1007C)\n"
+    "  ck(rm.call_result_vfp(call, 0) == 0x40900000)\n"
+    "  ck(rm.call_result_vfp(call, 63) == 0xCAFEBABE)\n"
+    "  ck(rm.call_set_result(call, 0x1011, 0) == true)\n"
+    "  ck(rm.call_set_result_vfp(call, 63, 0xDEADBEEF) == true)\n"
+    "end)\n"
+    "if not h3 then error(e3) end\n"
+    "rm.event('host.frame', function()\n"
+    "  local ptr, pe = rm.guest_alloc(16)\n"
+    "  if not ptr then error(pe) end\n"
+    "  rm.guest_write_u32(ptr, 0x100)\n"
+    "  rm.guest_write_u32(ptr + 4, 0x200)\n"
+    "  local f = { r = {1, 2, ptr, 4}, stack = {0x10,0x20,0x30,0x40,0x1005,0x06,0x07,0x08,0x09,0x0A,0x0B,0x0C},\n"
+    "    f = {1.5, 2.5, 3.0}, d = {[3] = 8.25}, v = {[33] = 0x12345678} }\n"
+    "  local res = rm.guest_call_raw(0x4FAFC4, f)\n"
+    "  local function hex(v) return string.format('%x', v) end\n"
+    "  rm.guest_free(ptr)\n"
+    "  rm.notify('frame-hook', table.concat({'bad='..bad, 'n='..checks, hex(res.r[1]), hex(res.r[2]), hex(res.r[3]), hex(res.r[4]), hex(res.r12), hex(res.fpscr), hex(res.v[1]), hex(res.v[4]), hex(res.v[5]), hex(res.v[6]), hex(res.v[33]), hex(res.v[64])}, '/'))\n"
     "end)\n";
 
 static const char *LUA_SHADER_SCRIPT =
@@ -1005,6 +1277,25 @@ static const char *LUA_REG_AUTO_B =
     "rm.guest_write_u32(0x12010024, w.values.piece_id)\n"
     "rm.notify('regauto', string.format('auto-b id=0x%x', w.values.piece_id))\n";
 
+static const char *LUA_REG_RANGE =
+    "local mhgu = assert(load(rm.asset_read('lib/mhgu.lua')))()\n"
+    "local wr, mr = mhgu.WEAPON_ID_RANGE, mhgu.METADATA_AUTO_RANGE\n"
+    "local wf, mf = 0, 0\n"
+    "for i = wr[1], 0x7fff do if rm.content_claim('weapon_piece', i) then wf = wf + 1 end end\n"
+    "for i = mr[1], 0x7fff do if rm.content_claim('item', i) then mf = mf + 1 end end\n"
+    "local wex = (rm.content_claim('weapon_piece', 0xfffe) and true or false) and (rm.content_claim('weapon_piece', 0xffff) and true or false)\n"
+    "local iex = rm.content_claim('item', 0xffff) and true or false\n"
+    "local hi_ok = pcall(rm.content_claim, 'weapon_piece', 0x10000)\n"
+    "local icon_ok, icon_err = rm.content_claim('icon_slot', 256)\n"
+    "local style_ok, style_err = rm.content_claim('style_id', 9)\n"
+    "mhgu.weapon('range:blade', {name='Range Blade', kind=7})\n"
+    "mhgu.item('range:item', {name='Range Item'})\n"
+    "mhgu.finalize()\n"
+    "local w = mhgu.get('weapon', 'range:blade')\n"
+    "local item_id = 0\n"
+    "for _, row in ipairs(rm.content_list('item')) do if row.owner == 'registry-range' then item_id = row.id end end\n"
+    "rm.notify('regrange', string.format('ranges=%x-%x/%x-%x fill=%d/%d explicit=%s/%s item=0x%x w=0x%x hi=%s icon256=%s style9=%s', wr[1], wr[2], mr[1], mr[2], wf, mf, tostring(wex), tostring(iex), item_id, w.values.piece_id, tostring(hi_ok), tostring(icon_ok ~= nil), tostring(style_ok ~= nil)))\n";
+
 static const char *LUA_REG_ON_HIT =
     "local mhgu = assert(load(rm.asset_read('lib/mhgu.lua')))()\n"
     "mhgu.style('onhit:style', {name='OnHit', base='guild', apply=false, kinds={7},\n"
@@ -1029,6 +1320,13 @@ static const char *LUA_REG_INSTANCES =
     "rm.guest_write_u32(0x12010050, a or 0); rm.guest_write_u32(0x12010054, b or 0)\n"
     "local up = a and rm.instance_update(a, 3, '{\"rank\":\"rare\",\"upgraded\":true}') or nil\n"
     "rm.notify('reginst', (a and b and up) and 'ok' or ('err a='..tostring(ea)..' b='..tostring(eb)..' up='..tostring(up)))\n";
+
+static const char *LUA_REG_INSTANCE_MANY =
+    "assert(rm.content_claim('custom',0x7000))\n"
+    "local last\n"
+    "for i=1,65537 do last = rm.instance_create('custom',0x7000,0) end\n"
+    "local n=0; for _ in ipairs(rm.instance_list('custom')) do n=n+1 end\n"
+    "rm.notify('instmany', (n==65537 and last==65537) and 'ok' or ('bad n='..n..' last='..tostring(last)))\n";
 
 static const char *LUA_REG_INSTANCE_READER =
     "local ok, err = pcall(function()\n"
@@ -1139,6 +1437,144 @@ static const char *LUA_REG_EXTRAS_READER =
     "  rm.notify('regextra', (good and 'ok' or 'bad') .. string.format(' item=0x%x equip=0x%x trait=0x%x recipe=0x%x', item and item.id or 0, equip and equip.id or 0, trait and trait.id or 0, recipe and recipe.id or 0))\n"
     "end)\n"
     "if not ok then rm.notify('regextra', 'error=' .. tostring(err)) end\n";
+
+// U28a: 8 catalog-only kinds use host-side u32 IDs (0x100..0xffffffff; custom 1..0xffffffff). Every claim keeps the
+// full value through content_meta / content_meta_get / content_list / instance_*; guest-bound kinds keep their
+// u16/u8 ranges and still reject >0xffff (or >255 for icon_slot) with a range error. mhgu.lua explicit metadata
+// content_id is aligned to 0x100..0xffffffff while its auto range stays the legacy 0x7000..0xffff.
+static const char *LUA_U28A_CATALOG =
+    "local mhgu = assert(load(rm.asset_read('lib/mhgu.lua')))()\n"
+    "local function m(kind, id) return '{\"id\":\"u28a:' .. kind .. '\",\"n\":' .. string.format('%d', id) .. '}' end\n"
+    "local raw = {\n"
+    "  { 'item', 0x12345678 }, { 'item', 0xfffffffe },\n"
+    "  { 'equipment', 0x10001 },\n"
+    "  { 'trait', 0x80000000 },\n"
+    "  { 'monster', 0xdeadbeef },\n"
+    "  { 'quest', 0x7fffffff },\n"
+    "  { 'map', 0x10001 },\n"
+    "  { 'recipe', 0xfffffffd },\n"
+    "  { 'custom', 0xffff0000 }, { 'custom', 0xfffffffe }, { 'custom', 0x12345678 },\n"
+    "}\n"
+    "for _, v in ipairs(raw) do\n"
+    "  assert(rm.content_claim(v[1], v[2]), 'claim ' .. v[1] .. ' ' .. string.format('0x%x', v[2]))\n"
+    "  assert(rm.content_meta(v[1], v[2], m(v[1], v[2])), 'meta ' .. v[1])\n"
+    "end\n"
+    "-- Auto allocation uses the full catalog u32 range and returns the exact ID.\n"
+    "assert(rm.content_alloc('trait', 0x10000000, 0x10000002) == 0x10000000)\n"
+    "assert(rm.content_alloc('trait', 0x10000000, 0x10000002) == 0x10000001)\n"
+    "assert(rm.content_alloc('trait', 0x10000000, 0x10000002) == 0x10000002)\n"
+    "local ex1, exerr = rm.content_alloc('trait', 0x10000000, 0x10000002)\n"
+    "assert(ex1 == nil and exerr:find('exhausted', 1, true), tostring(exerr))\n"
+    "for _, id in ipairs({ 0x10000000, 0x10000001, 0x10000002 }) do assert(rm.content_meta('trait', id, m('trait', id))) end\n"
+    "-- 0xffffffff is a valid catalog ID; allocating the last u32 value must not wrap, and a repeat reports exhausted.\n"
+    "assert(rm.content_alloc('custom', 0xffffffff, 0xffffffff) == 0xffffffff)\n"
+    "assert(rm.content_meta('custom', 0xffffffff, '{\"id\":\"u28a:custom:max\"}'))\n"
+    "local ex2, exerr2 = rm.content_alloc('custom', 0xffffffff, 0xffffffff)\n"
+    "assert(ex2 == nil and exerr2:find('exhausted', 1, true), tostring(exerr2))\n"
+    "-- mhgu.lua explicit content_id limit is aligned to u32: item/equipment/recipe >0xffff.\n"
+    "mhgu.item('u28a:mhgu_item', { name='U28A Item', content_id=0x10000 })\n"
+    "mhgu.equipment('u28a:mhgu_equip', { name='U28A Equip', content_id=0x12345678 })\n"
+    "mhgu.recipe('u28a:mhgu_recipe', { kind='shop', content_id=0xabcd1234, item='u28a:mhgu_item', price=10 })\n"
+    "mhgu.finalize()\n"
+    "-- content_list / content_meta_get return every full u32 ID (no 16-bit truncation); same numeric ID in\n"
+    "-- different kinds stays a separate namespace.\n"
+    "local expected = { item={0x10000,0x12345678,0xfffffffe}, equipment={0x10001,0x12345678}, trait={0x80000000,0x10000000,0x10000001,0x10000002}, monster={0xdeadbeef}, quest={0x7fffffff}, map={0x10001}, recipe={0xfffffffd,0xabcd1234}, custom={0xffff0000,0xfffffffe,0x12345678,0xffffffff} }\n"
+    "for kind, ids in pairs(expected) do\n"
+    "  local rows = rm.content_list(kind)\n"
+    "  assert(#rows == #ids, kind .. ' count=' .. tostring(#rows))\n"
+    "  for _, id in ipairs(ids) do\n"
+    "    local row\n"
+    "    for _, r in ipairs(rows) do if r.id == id then row = r end end\n"
+    "    assert(row and row.owner == 'registry-u28a', kind .. ' list ' .. string.format('0x%x', id))\n"
+    "    local meta, owner = rm.content_meta_get(kind, id)\n"
+    "    assert(meta and owner == 'registry-u28a', kind .. ' get ' .. string.format('0x%x', id))\n"
+    "    if id == 0x10000 and kind == 'item' then assert(meta:find('\"content_id\":65536', 1, true) and meta:find('\"id\":\"u28a:mhgu_item\"', 1, true), meta)\n"
+    "    elseif id == 0x12345678 and kind == 'equipment' then assert(meta:find('\"content_id\":305419896', 1, true) and meta:find('\"id\":\"u28a:mhgu_equip\"', 1, true), meta)\n"
+    "    elseif id == 0xabcd1234 and kind == 'recipe' then assert(meta:find('\"content_id\":2882343476', 1, true) and meta:find('\"id\":\"u28a:mhgu_recipe\"', 1, true), meta)\n"
+    "    elseif id == 0xffffffff and kind == 'custom' then assert(meta == '{\"id\":\"u28a:custom:max\"}', meta)\n"
+    "    else assert(meta == m(kind, id), meta) end\n"
+    "  end\n"
+    "end\n"
+    "local dup, duperr = rm.content_claim('item', 0x12345678)\n"
+    "assert(dup == nil and duperr:find('already claimed', 1, true) and duperr:find('0x12345678', 1, true), tostring(duperr))\n"
+    "-- Instances accept catalog content IDs >0xffff and return the full u32 content_id (0xffffffff included).\n"
+    "local i1 = assert(rm.instance_create('item', 0xfffffffe, 2, '{\"u28a\":\"item\"}'))\n"
+    "local g1 = assert(rm.instance_get(i1))\n"
+    "assert(g1.kind == 'item' and g1.content_id == 0xfffffffe and g1.level == 2 and g1.meta == '{\"u28a\":\"item\"}' and g1.owner == 'registry-u28a')\n"
+    "local i2 = assert(rm.instance_create('custom', 0xffffffff, 1))\n"
+    "local i3 = assert(rm.instance_create('trait', 0x10000002, 0, '{}'))\n"
+    "local g2 = assert(rm.instance_get(i2)); assert(g2.kind == 'custom' and g2.content_id == 0xffffffff and g2.level == 1)\n"
+    "local cl = rm.instance_list('custom'); assert(#cl == 1 and cl[1].id == i2 and cl[1].content_id == 0xffffffff)\n"
+    "local il = rm.instance_list('item'); assert(#il == 1 and il[1].id == i1 and il[1].content_id == 0xfffffffe)\n"
+    "local tl = rm.instance_list('trait'); assert(#tl == 1 and tl[1].id == i3 and tl[1].content_id == 0x10000002)\n"
+    "-- Guest-bound kinds: valid u16/u8 limits and the 0xffff sentinel still work; >0xffff / >255 is rejected.\n"
+    "assert(rm.content_claim('weapon_piece', 0x7f80) and rm.content_claim('weapon_piece', 0xffff))\n"
+    "assert(rm.content_meta('weapon_piece', 0xffff, '{\"id\":\"u28a:wp:ffff\"}'))\n"
+    "assert(rm.content_claim('style_id', 0xffff) and rm.content_claim('model_id', 0xffff) and rm.content_claim('weapon_type', 0xffff) and rm.content_claim('icon_slot', 255))\n"
+    "local function claim_err(kind, id)\n"
+    "  local ok, err = rm.content_claim(kind, id)\n"
+    "  assert(ok == nil and type(err) == 'string' and err:find('outside', 1, true), kind .. ' accepted 0x' .. string.format('%x', id) .. ': ' .. tostring(err))\n"
+    "  return err\n"
+    "end\n"
+    "local e1 = claim_err('weapon_piece', 0x10000); assert(e1:find('65535', 1, true), e1)\n"
+    "claim_err('weapon', 0x10000); claim_err('style_id', 0x10000); claim_err('style', 0x10000)\n"
+    "claim_err('model_id', 0x10000); claim_err('weapon_type', 0x10000); claim_err('icon_slot', 256); claim_err('icon_slot', 0x10000)\n"
+    "for _, k in ipairs({ 'weapon_piece', 'style_id', 'model_id', 'weapon_type', 'icon_slot' }) do\n"
+    "  local id, err = rm.content_alloc(k, 0x10000, 0x10001)\n"
+    "  assert(id == nil and type(err) == 'string' and err:find('empty range', 1, true), k .. ' alloc: ' .. tostring(err))\n"
+    "end\n"
+    "local m1, m2 = rm.content_meta_get('weapon_piece', 0x10000); assert(m1 == nil and m2 == nil)\n"
+    "local cm, cmerr = rm.content_meta('weapon_piece', 0x10000, '{}')\n"
+    "assert(cm == nil and cmerr:find('invalid args', 1, true), tostring(cmerr))\n"
+    "local ic1, ie1 = rm.instance_create('weapon_piece', 0x10000, 0)\n"
+    "assert(ic1 == nil and ie1:find('invalid kind/content', 1, true), tostring(ie1))\n"
+    "local ic2, ie2 = rm.instance_create('style_id', 0x10000, 0)\n"
+    "assert(ic2 == nil and ie2:find('invalid kind/content', 1, true), tostring(ie2))\n"
+    "local ic3, ie3 = rm.instance_create('icon_slot', 256, 0)\n"
+    "assert(ic3 == nil and ie3:find('invalid kind/content', 1, true), tostring(ie3))\n"
+    "-- Catalog IDs still work for instances; values outside u32 / unclaimed catalog IDs are rejected.\n"
+    "local i4 = assert(rm.instance_create('map', 0x10001, 0)); assert(rm.instance_get(i4).content_id == 0x10001)\n"
+    "local a1, ae1 = rm.content_claim('item', -1); assert(a1 == nil and ae1:find('0..0xffffffff', 1, true), tostring(ae1))\n"
+    "local a2, ae2 = rm.content_claim('item', 0x100000000); assert(a2 == nil and ae2:find('0..0xffffffff', 1, true), tostring(ae2))\n"
+    "local al, ale = rm.content_alloc('item', 0, 0x100000000); assert(al == nil and ale:find('0..0xffffffff', 1, true), tostring(ale))\n"
+    "local am, ame = rm.content_meta('item', 0x100000000, '{}'); assert(am == nil and ame:find('0..0xffffffff', 1, true), tostring(ame))\n"
+    "local ag, age = rm.content_meta_get('item', 0x100000000); assert(ag == nil and age:find('0..0xffffffff', 1, true), tostring(age))\n"
+    "local ii, iie = rm.instance_create('item', 0x100000000, 0); assert(ii == nil and iie:find('0..0xffffffff', 1, true), tostring(iie))\n"
+    "local iu, iue = rm.instance_create('item', 0x10001, 0); assert(iu == nil and iue:find('not registered', 1, true), tostring(iue))\n"
+    "rm.guest_write_u32(0x12010080, 1)\n"
+    "rm.notify('u28a-complete', 'ok')\n";
+
+// U28a conflict/release with >0xffff IDs: A owns item 0x12345678; B's same-kind claim conflicts (first claim wins,
+// full ID in the error) while the same numeric ID in equipment is a separate namespace; after A unloads B claims it.
+static const char *LUA_U28A_CLAIM_A =
+    "assert(rm.content_claim('item', 0x12345678))\n"
+    "assert(rm.content_meta('item', 0x12345678, '{\"id\":\"u28a:a\"}'))\n";
+
+static const char *LUA_U28A_CLAIM_B =
+    "local ok, err = rm.content_claim('item', 0x12345678)\n"
+    "if ok then\n"
+    "  assert(rm.content_meta('item', 0x12345678, '{\"id\":\"u28a:b\"}'))\n"
+    "  rm.guest_write_u32(0x12010090, 1)\n"
+    "else\n"
+    "  assert(type(err) == 'string' and err:find('already claimed', 1, true) and err:find('0x12345678', 1, true), tostring(err))\n"
+    "  local meta, owner = rm.content_meta_get('item', 0x12345678)\n"
+    "  assert(meta == '{\"id\":\"u28a:a\"}' and owner == 'u28a-claim-a', tostring(meta) .. '/' .. tostring(owner))\n"
+    "  rm.guest_write_u32(0x12010090, 2)\n"
+    "end\n"
+    "assert(rm.content_claim('equipment', 0x12345678))\n"
+    "assert(rm.content_meta('equipment', 0x12345678, '{\"id\":\"u28a:b:equip\"}'))\n"
+    "rm.notify('u28a-claim-b', 'ok')\n";
+
+// mhgu.lua metadata content_id upper bound: 0x100000000 is rejected, 0xffffffff is accepted.
+static const char *LUA_U28A_BAD =
+    "local mhgu = assert(load(rm.asset_read('lib/mhgu.lua')))()\n"
+    "mhgu.item('u28a:bad', { name='Too Big', content_id=0x100000000 })\n"
+    "mhgu.finalize()\n";
+
+static const char *LUA_U28A_MHGU_MAX =
+    "local mhgu = assert(load(rm.asset_read('lib/mhgu.lua')))()\n"
+    "mhgu.item('u28a:max', { name='Max Item', content_id=0xffffffff })\n"
+    "mhgu.finalize()\n";
 
 static const char *LUA_REG_ARTS =
     "local mhgu = assert(load(rm.asset_read('lib/mhgu.lua')))()\n"
@@ -1518,6 +1954,74 @@ static uint32_t hit_call(uint32_t a0, uint32_t a1, uint32_t a2) {
     return c.r[0];
 }
 
+static void test_style_routing(void) {
+    printf("\n== style-filtered function hooks ==\n");
+    mod("style-a", "",
+        "local h=assert(rm.hook('game.hit', rm.BEFORE, 0, function(c)\n"
+        "  assert(rm.style_query(rm.call_arg(c,0))==59271); rm.call_set_arg(c,0,8) end))\n"
+        "assert(not rm.style_filter(h,9,0) and not rm.style_filter(h,65536,0))\n"
+        "assert(not rm.style_filter(h,59271,4) and rm.style_filter(h,59271,0))\n"
+        "assert(not rm.style_filter(h,59272,0))\n"
+        "h=assert(rm.hook('game.hit',rm.AFTER,0,function(c) rm.call_set_result(c,rm.call_result(c)+1) end))\n"
+        "assert(rm.style_filter(h,59271,0))\n");
+    mod("style-b", "",
+        "local h=assert(rm.hook('game.hit',rm.AROUND,0,function(c) rm.call_set_result(c,77) end))\n"
+        "assert(rm.style_filter(h,59272,0))\n");
+    for (int rev = 0; rev < 2; ++rev) {
+        const char *ids[] = {rev ? "style-b" : "style-a", rev ? "style-a" : "style-b"};
+        start(ids, 2);
+        CHECK(runtime_mods_loaded_count() == 2 && runtime_mods_hook_count() == 3);
+        g_original_calls = style_lookups = 0;
+        test_style_id = 0;
+        CHECK(hit_call(5,3,2) == 23 && g_original_calls == 1 && style_lookups == 1);
+        test_style_id = 59271;
+        CHECK(hit_call(5,3,2) == 33 && g_original_calls == 2); // AFTER still sees the entry route.
+        test_style_id = 59272;
+        CHECK(hit_call(5,3,2) == 77 && g_original_calls == 2);
+        CHECK(hit_call(6,3,2) == 26 && g_original_calls == 3);
+        CHECK(!runtime_mods_error_count("style-a") && !runtime_mods_error_count("style-b"));
+        stop();
+    }
+    // An event inside the guest query appends a hook for the same address.
+    // It may only take effect on the next dispatch, even if the vector grows.
+    mod("style-reenter", "",
+        "local h=assert(rm.hook('game.hit',rm.BEFORE,0,function() end))\n"
+        "assert(rm.style_filter(h,59271,0))\n"
+        "assert(rm.event('host.frame',function()\n"
+        "  local late=assert(rm.hook('game.hit',rm.BEFORE,0,function(c) rm.call_set_arg(c,0,8) end))\n"
+        "  assert(not rm.style_filter(late,59271,0)) end))\n");
+    const char *nested[] = {"style-reenter"};
+    start(nested, 1);
+    test_style_id = 59271;
+    style_reenter = 1;
+    CHECK(hit_call(5,3,2) == 23 && runtime_mods_hook_count() == 2);
+    CHECK(hit_call(5,3,2) == 32 && !runtime_mods_error_count("style-reenter"));
+    stop();
+
+    // A rejected content batch must not route to another mod's matching ID.
+    mod("style-rejected", "",
+        "assert(rm.register_content('{}'))\n"
+        "local h=assert(rm.hook('game.hit',rm.AROUND,0,function(c) rm.call_set_result(c,99) end))\n"
+        "assert(rm.style_filter(h,59271,0))\n");
+    const char *rejected[] = {"style-rejected"};
+    start(rejected, 1);
+    CHECK(runtime_mods_hook_count() == 1 && hit_call(5,3,2) == 23);
+    runtime_mods_content_drain(NULL, NULL);
+    CHECK(hit_call(5,3,2) == 23);
+    stop();
+
+    mod("style-owner", "",
+        "assert(rm.hook('game.hit',rm.BEFORE,0,function() end)==1)\n"
+        "local h=assert(rm.hook('game.hit',rm.REPLACE,0,function(c) rm.call_set_result(c,87) end))\n"
+        "assert(not rm.style_filter(h,59271,0))\n");
+    mod("style-other", "", "assert(not rm.style_filter(1,59271,0))\n");
+    const char *ownership[] = {"style-owner", "style-other"};
+    start(ownership, 2);
+    test_style_id = 0;
+    CHECK(runtime_mods_loaded_count() == 2 && hit_call(5,3,2) == 87);
+    stop();
+}
+
 static void test_hook_chain(void) {
     printf("\n== managed Lua hook chain (BEFORE/AROUND/AFTER + priority + next twice) ==\n");
     const char *ids[] = {"hit-info", "bonus-round"};
@@ -1601,6 +2105,317 @@ static void test_short_replace_errors(void) {
         g_force_detour = 0;
         stop();
     }
+}
+
+// Match owner and phase, not the load-order-dependent registration number.
+static int stats_match(Rows *rows, const char *owner, const char *phase, const char *traffic, const char *detail) {
+    int n = 0;
+    for (int i = 0; i < rows->n; ++i) {
+        const RmUiRow *r = &rows->rows[i];
+        if (!strncmp(r->id, "rm.manage:hook:", 15) && !strncmp(r->title, owner, strlen(owner)) &&
+            strstr(r->title, phase) && strstr(r->title, traffic) && strstr(r->help, detail)) ++n;
+    }
+    return n;
+}
+
+// ---- minimal strict JSON validator for the exported compatibility report ----
+// The test binary has no JSON library. This validates the whole document (strings/escapes, numbers,
+// literals, nesting, commas, no trailing garbage) so schema 2 additions cannot ship invalid JSON.
+typedef struct { const char *s; size_t i; } JsonScan;
+
+static void json_ws(JsonScan *j) {
+    while (j->s[j->i] == ' ' || j->s[j->i] == '\t' || j->s[j->i] == '\n' || j->s[j->i] == '\r') j->i++;
+}
+
+static int json_string(JsonScan *j) {
+    if (j->s[j->i] != '"') return 0;
+    j->i++;
+    while (j->s[j->i] && j->s[j->i] != '"') {
+        unsigned char c = (unsigned char)j->s[j->i++];
+        if (c == '\\') {
+            char e = j->s[j->i++];
+            if (!e) return 0;
+            if (e == 'u') {
+                for (int k = 0; k < 4; k++) {
+                    char h = j->s[j->i++];
+                    if (!((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F'))) return 0;
+                }
+            } else if (!strchr("\"\\/bfnrt", e)) return 0;
+        } else if (c < 0x20) return 0;
+    }
+    if (j->s[j->i] != '"') return 0;
+    j->i++;
+    return 1;
+}
+
+static int json_number(JsonScan *j) {
+    if (j->s[j->i] == '-') j->i++;
+    if (j->s[j->i] == '0') j->i++;
+    else if (j->s[j->i] >= '1' && j->s[j->i] <= '9') {
+        while (j->s[j->i] >= '0' && j->s[j->i] <= '9') j->i++;
+    } else return 0;
+    if (j->s[j->i] == '.') {
+        j->i++;
+        if (!(j->s[j->i] >= '0' && j->s[j->i] <= '9')) return 0;
+        while (j->s[j->i] >= '0' && j->s[j->i] <= '9') j->i++;
+    }
+    if (j->s[j->i] == 'e' || j->s[j->i] == 'E') {
+        j->i++;
+        if (j->s[j->i] == '+' || j->s[j->i] == '-') j->i++;
+        if (!(j->s[j->i] >= '0' && j->s[j->i] <= '9')) return 0;
+        while (j->s[j->i] >= '0' && j->s[j->i] <= '9') j->i++;
+    }
+    return 1;
+}
+
+static int json_value(JsonScan *j, int depth) {
+    if (depth > 32) return 0;
+    json_ws(j);
+    char c = j->s[j->i];
+    if (c == '{') {
+        j->i++;
+        json_ws(j);
+        if (j->s[j->i] == '}') { j->i++; return 1; }
+        for (;;) {
+            json_ws(j);
+            if (!json_string(j)) return 0;
+            json_ws(j);
+            if (j->s[j->i] != ':') return 0;
+            j->i++;
+            if (!json_value(j, depth + 1)) return 0;
+            json_ws(j);
+            if (j->s[j->i] == ',') { j->i++; continue; }
+            if (j->s[j->i] == '}') { j->i++; return 1; }
+            return 0;
+        }
+    }
+    if (c == '[') {
+        j->i++;
+        json_ws(j);
+        if (j->s[j->i] == ']') { j->i++; return 1; }
+        for (;;) {
+            if (!json_value(j, depth + 1)) return 0;
+            json_ws(j);
+            if (j->s[j->i] == ',') { j->i++; continue; }
+            if (j->s[j->i] == ']') { j->i++; return 1; }
+            return 0;
+        }
+    }
+    if (c == '"') return json_string(j);
+    if (c == '-' || (c >= '0' && c <= '9')) return json_number(j);
+    if (!strncmp(j->s + j->i, "true", 4)) { j->i += 4; return 1; }
+    if (!strncmp(j->s + j->i, "false", 5)) { j->i += 5; return 1; }
+    if (!strncmp(j->s + j->i, "null", 4)) { j->i += 4; return 1; }
+    return 0;
+}
+
+static int json_valid(const char *s) {
+    JsonScan j = {s, 0};
+    if (!json_value(&j, 0)) return 0;
+    json_ws(&j);
+    return j.s[j.i] == 0;
+}
+
+static int contains_range(const char *s, const char *e, const char *needle) {
+    size_t n = strlen(needle);
+    for (const char *p = s; p + n <= e; ++p)
+        if (!memcmp(p, needle, n)) return 1;
+    return 0;
+}
+
+// Expected platform string (mirrors report_platform in runtime_mod_report.inc).
+static const char *expected_platform(void) {
+#if defined(__ANDROID__)
+    return "android";
+#elif defined(MHGU_OHOS)
+    return "ohos";
+#elif defined(_WIN32)
+    return "windows";
+#elif defined(__APPLE__)
+    return "macos";
+#elif defined(__linux__)
+    return "linux";
+#else
+    return "other";
+#endif
+}
+
+// Expected schema-2 host object, derived from the native capability query (never hardcodes 0x0006 or effects).
+static void expected_host_json(char *out, size_t cap) {
+    static const uint32_t ids[6] = {0x0001u, 0x0002u, 0x0003u, 0x0004u, 0x0005u, 0x0006u};
+    uint32_t s5 = 0, v5 = 0, f5 = 0;
+    CHECK(rm_host_capability_query(0x0005u, &s5, &v5, &f5) == 0);
+    size_t n = (size_t)snprintf(out, cap,
+        "\"host\":{\"api\":1,\"native_abi\":18,\"abi_min\":13,\"abi_max\":18,\"platform\":\"%s\","
+        "\"game\":\"1.4.0\",\"effects\":%s,\"capabilities\":[",
+        expected_platform(), s5 ? "true" : "false");
+    for (int i = 0; i < 6; i++) {
+        uint32_t s = 0, v = 0, f = 0;
+        CHECK(rm_host_capability_query(ids[i], &s, &v, &f) == 0);
+        n += (size_t)snprintf(out + n, cap - n, "%s{\"id\":%u,\"supported\":%u,\"version\":%u,\"flags\":%u}",
+                              i ? "," : "", ids[i], s, v, f);
+    }
+    snprintf(out + n, cap - n, "]}");
+}
+
+static char report_json[256*1024];
+static char report_json2[256*1024];
+// B1.2b: digest of the canonical empty entries array "[]" (sha256: + first 32 hex chars).
+#define EMPTY_MAP_DIGEST "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5"
+static void save_report(void) {
+    char path[1200];
+    snprintf(path, sizeof path, "%s/compatibility.json", g_mods);
+    rm_ui_activate("rm.manage:export-compat");
+    CHECK(row_value_is(row_find(diagnostic_rows(0), "rm.manage:export-compat"), "Report saved"));
+    int len = read_log_file(path, report_json, sizeof report_json);
+    CHECK(len > 0 && (size_t)len < sizeof report_json - 1 &&
+          strstr(report_json, "\"format\":\"mhguxx-rm-compat\",\"schema\":2") &&
+          !strstr(report_json, "\"schema\":1") && json_valid(report_json));
+}
+
+static void test_compat_report(void) {
+    puts("== explicit compatibility report, rollback and redaction ==");
+    mod("report-good", "",
+        "local h=assert(rm.hook('game.hit',rm.BEFORE,-7,function() end))\n"
+        "assert(rm.style_filter(h,59271,0))\n"
+        "assert(rm.content_claim('custom',23) and rm.content_meta('custom',23,'PRIVATE-META'))\n"
+        "local p=assert(rm.patch_add(0x10000000,{0x11,0x22},'PRIVATE-PATCH'))\n"
+        "assert(rm.event('host.frame',function() rm.patch_remove(p); rm.hook_remove(h) end))\n");
+    mod("report-fail", "", "assert(rm.hook('game.hit',rm.AFTER,0,function() end))\nerror('PRIVATE-ERROR')\n");
+    mod("report-insn", "", LUA_INSN_AFTER);
+    const char *ids[] = {"report-good", "report-fail", "report-insn"};
+    char path[1200], tmp[1200];
+    snprintf(path, sizeof path, "%s/compatibility.json", g_mods);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    remove(path);
+    remove(tmp);
+    set_env("MHGU_RM_HOOK_STATS", "0");
+    start(ids, 3);
+    const RmUiRow *r = row_find(diagnostic_rows(0), "rm.manage:export-compat");
+    CHECK(r && r->enabled && r->action && !r->value[0]);
+    CHECK(read_log_file(path, report_json, sizeof report_json) == -1);
+    rm_ui_adjust("rm.manage:priority:report-insn", -2);
+    save_report();
+    CHECK(strstr(report_json, "\"id\":\"report-insn\",\"version\":\"1.0.0\",\"kind\":\"lua\",\"state\":\"loaded\",\"batch\":\"none\",\"order\":2"));
+    CHECK(strstr(report_json, "\"id\":\"report-fail\",\"version\":\"1.0.0\",\"kind\":\"lua\",\"state\":\"failed\""));
+    CHECK(!strstr(report_json, "\"owner\":\"report-fail\"") && !strstr(report_json, "PRIVATE-") &&
+          !strstr(report_json, "10000000") && !strstr(report_json, "\"stats\":"));
+    CHECK(strstr(report_json, "\"region\":\"main\",\"offset\":\"0x170968\",\"phase\":\"before\",\"priority\":-7,\"size\":4,\"scope\":\"style:59271:r0\""));
+    CHECK(strstr(report_json, "\"owner\":\"report-insn\",\"kind\":\"insn\"") && strstr(report_json, "\"offset\":\"0x67254\""));
+    CHECK(strstr(report_json, "\"region\":\"other\",\"offset\":null,\"phase\":\"exclusive\",\"priority\":0,\"size\":2"));
+    CHECK(strstr(report_json, "\"owner\":\"report-good\",\"type\":\"custom\",\"id\":23"));
+    // Schema 2 is additive: schema-1 keys/values above are unchanged; new sections/fields follow.
+    {
+        char host_expected[1024];
+        expected_host_json(host_expected, sizeof host_expected);
+        CHECK(strstr(report_json, host_expected) != NULL);
+        CHECK(strstr(report_json, "\"format\":\"mhguxx-rm-compat\",\"schema\":2,\"launcher\":\"test-version\",\"platform\":\"") != NULL);
+        CHECK(strstr(report_json, "\"game\":\"1.4.0\",\"api\":1,\"native_abi\":18,\"hook_stats\":false,\n\"host\"") != NULL);
+        CHECK(strstr(report_json, "\"id\":\"report-good\",\"version\":\"1.0.0\",\"kind\":\"lua\",\"state\":\"loaded\",\"batch\":\"none\",\"order\":1,\"hooks_disabled\":false,\"declared_abi\":null,\"actual_abi\":null,\"capabilities\":{\"required\":[],\"optional\":[],\"missing\":[]},\"registration\":{\"batch\":\"none\",\"accepted\":0,\"rejected\":0,\"rc\":0},\"identity\":{\"claims\":1}"));
+        CHECK(strstr(report_json, "\"id\":\"report-fail\",\"version\":\"1.0.0\",\"kind\":\"lua\",\"state\":\"failed\",\"batch\":\"none\",\"declared_abi\":null,\"actual_abi\":null,\"capabilities\":{\"required\":[],\"optional\":[],\"missing\":[]},\"registration\":{\"batch\":\"none\",\"accepted\":0,\"rejected\":0,\"rc\":0},\"reason\":\"load_failed\",\"identity\":{\"claims\":0}"));
+        // B1.2b: mapping is loaded (absent file = empty mapping, version 0 + digest of "[]"); this scenario is unkeyed.
+        CHECK(strstr(report_json, "\"identity\":{\"mapping_version\":0,\"digest\":\"" EMPTY_MAP_DIGEST "\",\"implemented\":true,\n\"entries\":[\n{\"owner\":\"report-good\",\"kind\":\"custom\",\"id\":23,\"key\":null,\"status\":\"unkeyed\"}],\n\"conflicts\":[],\n\"unresolved\":[]}"));
+        CHECK(strstr(report_json, "\"resources\":{\"effects_owners\":[],\"guest_blocks\":0,\"ldn_sockets\":[],\"claims\":1,\"instances\":0,\"stage_hooks\":0,\"content_batches\":0}"));
+        CHECK(strstr(report_json, "\"formats\":{\"content\":1,\"wid\":2},\n\"handshake\":null\n}"));
+        // hook_order: active hook + patch + instruction hook in registration (seq) order; target null when unportable.
+        const char *hs = strstr(report_json, "\"hook_order\":[");
+        const char *he = hs ? strstr(hs, "],\n\"identity\"") : NULL;
+        const char *h1 = strstr(report_json, "\"owner\":\"report-good\",\"target\":{\"region\":\"main\",\"offset\":\"0x170968\"},\"kind\":\"hook\",\"priority\":-7,\"phase\":\"before\",\"size\":4}");
+        const char *h2 = strstr(report_json, "\"owner\":\"report-good\",\"target\":null,\"kind\":\"patch\",\"priority\":0,\"phase\":\"exclusive\",\"size\":2}");
+        const char *h3 = strstr(report_json, "\"owner\":\"report-insn\",\"target\":{\"region\":\"main\",\"offset\":\"0x67254\"},\"kind\":\"insn\",\"priority\":0,\"phase\":\"after\",\"size\":4}");
+        CHECK(hs && he && h1 && h2 && h3 && h1 > hs && h2 > h1 && h3 > h2 && h3 < he);
+        unsigned long long seqs[8];
+        int nseq = 0;
+        for (const char *p = hs; hs && he && p < he && nseq < 8;) {
+            const char *q = strstr(p, "{\"seq\":");
+            if (!q || q >= he) break;
+            seqs[nseq++] = strtoull(q + 7, NULL, 10);
+            p = q + 7;
+        }
+        CHECK(nseq == 3 && seqs[0] < seqs[1] && seqs[1] < seqs[2]);
+    }
+    // An occupied staging name must not damage the previous report or that file.
+    put("compatibility.json.tmp", "busy");
+    rm_ui_activate("rm.manage:export-compat");
+    CHECK(row_value_is(row_find(diagnostic_rows(0), "rm.manage:export-compat"), "Report export failed"));
+    CHECK(read_log_file(tmp, report_json, sizeof report_json) == 4 && !strcmp(report_json, "busy"));
+    CHECK(read_log_file(path, report_json, sizeof report_json) > 0 && strstr(report_json, "style:59271:r0"));
+    remove(tmp);
+    runtime_mods_frame(.016f);
+    save_report();
+    CHECK(!strstr(report_json, "style:59271:r0") && !strstr(report_json, "\"kind\":\"patch\""));
+    {
+        const char *hs = strstr(report_json, "\"hook_order\":[");
+        const char *he = hs ? strstr(hs, "],\n\"identity\"") : NULL;
+        CHECK(hs && he);
+        CHECK(hs && he && contains_range(hs, he, "\"owner\":\"report-insn\",\"target\":{\"region\":\"main\",\"offset\":\"0x67254\"},\"kind\":\"insn\",\"priority\":0,\"phase\":\"after\",\"size\":4}"));
+        CHECK(hs && he && !contains_range(hs, he, "\"owner\":\"report-good\""));
+        CHECK(strstr(report_json, "\"identity\":{\"mapping_version\":0,\"digest\":\"" EMPTY_MAP_DIGEST "\",\"implemented\":true,\n\"entries\":[\n{\"owner\":\"report-good\",\"kind\":\"custom\",\"id\":23,\"key\":null,\"status\":\"unkeyed\"}]") != NULL);
+        CHECK(strstr(report_json, "\"resources\":{\"effects_owners\":[],\"guest_blocks\":0,\"ldn_sockets\":[],\"claims\":1,\"instances\":0,\"stage_hooks\":0,\"content_batches\":0}"));
+    }
+    stop();
+}
+
+static void test_hook_stats(void) {
+    printf("\n== per-registration hook diagnostics ==\n");
+    const char *chain[] = {"hit-info", "short-circuit", "bonus-round", "replace-a"};
+    set_env("MHGU_RM_HOOK_STATS", "0");
+    start(chain, 4);
+    CHECK(hit_call(5, 3, 2) == 1012);
+    CHECK(!row_find(diagnostic_rows(0), "rm.manage:hooks"));
+    stop();
+
+    set_env("MHGU_RM_HOOK_STATS", "1");
+    start(chain, 4);
+    g_original_calls = 0;
+    CHECK(hit_call(5, 3, 2) == 1012 && hit_call(5, 3, 2) == 1012);
+    CHECK(!g_original_calls && runtime_mods_conflicts_count(RM_CONFLICT_SHORT_CIRCUIT) == 1);
+    Rows *rows = diagnostic_rows(0);
+    CHECK(row_find(rows, "rm.manage:hooks"));
+    CHECK(stats_match(rows, "short-circuit#", "AROUND", "calls=2 missed=0", "next=0 skip=0 no_next=2 errors=0") == 1);
+    CHECK(stats_match(rows, "hit-info#", "AROUND", "calls=0 missed=2", "last=short-circuit#") == 1);
+    CHECK(stats_match(rows, "bonus-round#", "AROUND", "calls=0 missed=2", "last=short-circuit#") == 1);
+    CHECK(stats_match(rows, "replace-a#", "REPLACE", "calls=0 missed=2", "last=short-circuit#") == 1);
+    CHECK(stats_match(rows, "hit-info#", "BEFORE", "calls=2 missed=0", "") == 1);
+    CHECK(stats_match(rows, "hit-info#", "AFTER", "calls=2 missed=0", "") == 1);
+    save_report();
+    CHECK(strstr(report_json, "\"missed\":2,\"last\":{\"owner\":\"short-circuit\""));
+    CHECK(strstr(report_json, "\"kind\":\"short_circuit\",\"owner\":\"short-circuit\""));
+    stop();
+
+    const char *ids[] = {"hit-info", "stats-gate", "errors"};
+    start(ids, 3);
+    g_original_calls = 0;
+    CHECK(hit_call(5, 3, 2) == 42);   // explicit skip, then AFTER
+    CHECK(hit_call(5, 3, 2) == 26);   // call_skip then call_next twice
+    CHECK(hit_call(5, 3, 2) == 26);   // error before next, fall through
+    CHECK(hit_call(5, 3, 2) == 26);   // error after next, no second dispatch
+    CHECK(hit_call(5, 3, 2) == 42);   // the failing downstream hook is now disabled
+    CHECK(g_original_calls == 3);
+    rows = diagnostic_rows(0);
+    CHECK(stats_match(rows, "stats-gate#", "AROUND", "", "") == 1); // removed sibling never counted
+    CHECK(stats_match(rows, "stats-gate#", "AROUND", "calls=5 missed=0", "next=2 skip=2 no_next=0 errors=2") == 1);
+    CHECK(stats_match(rows, "hit-info#", "AROUND", "calls=3 missed=2", "next=3 skip=0 no_next=0 errors=0 last=stats-gate#") == 1);
+    CHECK(stats_match(rows, "errors#", "AROUND", "calls=3 missed=1", "next=0 skip=0 no_next=0 errors=3 last=stats-gate#") == 1);
+    stop();
+
+    // Fail-open reuses the same frame depth. A previous call_skip must not
+    // turn the next handler's ordinary early return into an explicit skip.
+    const char *recover[] = {"stats-gate", "short-circuit"};
+    start(recover, 2);
+    CHECK(hit_call(5, 3, 2) == 48);
+    CHECK(hit_call(5, 3, 2) == 1006);
+    CHECK(hit_call(5, 3, 2) == 1006);
+    rows = diagnostic_rows(0);
+    CHECK(stats_match(rows, "short-circuit#", "AROUND", "calls=2 missed=1", "next=0 skip=0 no_next=2 errors=0") == 1);
+    stop();
+
+    const char *only[] = {"replace-a"};
+    start(only, 1);
+    CHECK(hit_call(5, 3, 2) == 532);
+    CHECK(stats_match(diagnostic_rows(0), "replace-a#", "REPLACE", "calls=1 missed=0", "errors=0") == 1);
+    stop();
+    set_env("MHGU_RM_HOOK_STATS", "0");
 }
 
 static void test_init_failures(void) {
@@ -1801,6 +2616,551 @@ static void test_dependencies(void) {
     }
 }
 
+// task-59: dependency/conflict tiers (recommends/suggests/soft_conflicts), [mod] provides aliases, alias-aware
+// validation/ordering/cycle edges, startup diagnostics log lines and F1 summary/failure/advisory rows.
+static void test_dependency_tiers(void) {
+    printf("\n== dependency tiers: provides aliases, recommends/suggests/soft_conflicts, cycle edges, diagnostics ==\n");
+    // This 1024-row buffer alone uses ~1.8 MiB. The caller can already
+    // have an inlined Rows on MinGW's 2 MiB test stack.
+    static Rows b;
+    // ---- provides aliases: required / optional / conflict / after / before, exact-id precedence ----
+    {
+        const char *ids[] = {"alias-prov-a", "alias-req"};
+        const char *want[] = {"alias-prov-a", "alias-req"};
+        start(ids, 2);
+        printf("alias required: loaded=%d failed=%d order=[%s,%s] err=%s\n", runtime_mods_loaded_count(), runtime_mods_failed_count(),
+               runtime_mods_loaded_id(0) ? runtime_mods_loaded_id(0) : "-", runtime_mods_loaded_id(1) ? runtime_mods_loaded_id(1) : "-",
+               runtime_mods_last_init_error());
+        CHECK(runtime_mods_loaded_count() == 2 && runtime_mods_failed_count() == 0);
+        CHECK(order_is(want, 2));
+        CHECK(runtime_mods_last_init_error()[0] == 0);
+        memset(&b, 0, sizeof b);
+        rm_ui_rows(RM_UI_PAGE_MANAGE, 0, collect, &b);
+        const RmUiRow *prov = row_find(&b, "rm.manage.hdr.alias-prov-a");
+        CHECK(prov && strstr(prov->help, "provides=core, corelib") != NULL);
+        const RmUiRow *req = row_find(&b, "rm.manage.hdr.alias-req");
+        CHECK(req && strstr(req->help, "requires core >=2.0.0: ok 2.1.0 (provider alias-prov-a)") != NULL);
+        const RmUiRow *dr = row_find(&b, "rm.manage.dep.alias-req.0");
+        CHECK(dr && strstr(dr->title, "requires core >=2.0.0 -> ok 2.1.0 (provider alias-prov-a)") != NULL);
+        stop();
+    }
+    {
+        const char *ids[] = {"alias-prov-a", "alias-req2"};
+        const char *want[] = {"alias-prov-a", "alias-req2"};
+        start(ids, 2);
+        CHECK(order_is(want, 2) && runtime_mods_failed_count() == 0);
+        stop();
+    }
+    {
+        // Multiple providers: required is satisfied by any matching provider and waits for all providers.
+        const char *ids[] = {"alias-prov-a", "alias-prov-b", "alias-req"};
+        const char *want[] = {"alias-prov-a", "alias-prov-b", "alias-req"};
+        start(ids, 3);
+        CHECK(order_is(want, 3) && runtime_mods_failed_count() == 0);
+        stop();
+    }
+    {
+        // A matching provider already loaded satisfies the dependency: alias-req must not wait for alias-prov-dep
+        // (a second provider that itself depends on alias-req) — that would be a false cycle.
+        const char *ids[] = {"alias-prov-a", "alias-req", "alias-prov-dep"};
+        const char *want[] = {"alias-prov-a", "alias-req", "alias-prov-dep"};
+        start(ids, 3);
+        printf("alias loaded provider: order=[%s,%s,%s] failed=%d err=%s\n", runtime_mods_loaded_id(0) ? runtime_mods_loaded_id(0) : "-",
+               runtime_mods_loaded_id(1) ? runtime_mods_loaded_id(1) : "-", runtime_mods_loaded_id(2) ? runtime_mods_loaded_id(2) : "-",
+               runtime_mods_failed_count(), runtime_mods_last_init_error());
+        CHECK(order_is(want, 3) && runtime_mods_failed_count() == 0);
+        CHECK(runtime_mods_last_init_error()[0] == 0);
+        stop();
+    }
+    {
+        const char *ids[] = {"alias-prov-a", "alias-req-old"};
+        start(ids, 2);
+        printf("alias required mismatch: loaded=%d failed=%d err=%s\n", runtime_mods_loaded_count(), runtime_mods_failed_count(),
+               runtime_mods_last_init_error());
+        CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 1);
+        CHECK(strstr(runtime_mods_last_init_error(),
+                     "requires alias 'core' >=3.0.0, no provider matches (alias-prov-a 2.1.0)") != NULL);
+        memset(&b, 0, sizeof b);
+        rm_ui_rows(RM_UI_PAGE_MANAGE, 0, collect, &b);
+        const RmUiRow *dr = row_find(&b, "rm.manage.dep.alias-req-old.0");
+        CHECK(dr && strstr(dr->title, "requires core >=3.0.0 -> needs >=3.0.0, no provider matches (alias-prov-a 2.1.0)") != NULL);
+        const RmUiRow *fail = row_find(&b, "rm.manage.diag.fail.alias-req-old");
+        CHECK(fail && strstr(fail->title, "requires alias 'core' >=3.0.0") != NULL && strstr(fail->help, "fix:") != NULL);
+        stop();
+    }
+    {
+        // Disabled alias provider: the error names the alias and the disabled provider(s).
+        const char *ids[] = {"alias-req2"};
+        start(ids, 1);
+        printf("alias disabled provider: loaded=%d failed=%d err=%s\n", runtime_mods_loaded_count(), runtime_mods_failed_count(),
+               runtime_mods_last_init_error());
+        CHECK(runtime_mods_loaded_count() == 0 && runtime_mods_failed_count() == 1);
+        CHECK(strstr(runtime_mods_last_init_error(),
+                     "required dependency alias 'corelib' is not enabled (no enabled provider; disabled provider: alias-prov-a 2.1.0") != NULL);
+        CHECK(strstr(runtime_mods_last_init_error(), "alias 'corelib'") != NULL);
+        stop();
+        // No provider at all: names the dependency and says no provider (keeps the historical prefix).
+        const char *ghost[] = {"alias-req-ghost"};
+        start(ghost, 1);
+        printf("alias missing: loaded=%d failed=%d err=%s\n", runtime_mods_loaded_count(), runtime_mods_failed_count(),
+               runtime_mods_last_init_error());
+        CHECK(runtime_mods_loaded_count() == 0 && runtime_mods_failed_count() == 1);
+        CHECK(strstr(runtime_mods_last_init_error(),
+                     "required dependency 'ghostlib' is not enabled (no provider: not installed as a mod id or alias)") != NULL);
+        stop();
+    }
+    {
+        // Exact mod id wins over alias providers for required dependencies.
+        const char *ids[] = {"core", "alias-prov-a", "alias-req"};
+        start(ids, 3);
+        printf("exact id precedence required: loaded=%d failed=%d err=%s\n", runtime_mods_loaded_count(), runtime_mods_failed_count(),
+               runtime_mods_last_init_error());
+        CHECK(runtime_mods_loaded_count() == 2 && runtime_mods_failed_count() == 1);
+        CHECK(strstr(runtime_mods_last_init_error(), "requires core >=2.0.0, found 1.0.0") != NULL);
+        stop();
+    }
+    {
+        // Exact mod id wins over alias providers for hard conflicts as well.
+        const char *ids[] = {"core", "alias-prov-a", "alias-conflict"};
+        start(ids, 3);
+        CHECK(runtime_mods_loaded_count() == 3 && runtime_mods_failed_count() == 0);
+        CHECK(runtime_mods_last_init_error()[0] == 0);
+        stop();
+    }
+    {
+        // Optional alias: absent/disabled OK; any matching provider OK; present but no match fails.
+        const char *one[] = {"alias-opt"};
+        start(one, 1);
+        CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
+        CHECK(runtime_mods_last_init_error()[0] == 0);
+        stop();
+        const char *ids[] = {"alias-prov-a", "alias-opt"};
+        const char *want[] = {"alias-prov-a", "alias-opt"};
+        start(ids, 2);
+        CHECK(order_is(want, 2) && runtime_mods_failed_count() == 0);
+        stop();
+        const char *bad[] = {"alias-prov-old", "alias-opt"};
+        start(bad, 2);
+        printf("alias optional mismatch: loaded=%d failed=%d err=%s\n", runtime_mods_loaded_count(), runtime_mods_failed_count(),
+               runtime_mods_last_init_error());
+        CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 1);
+        CHECK(strstr(runtime_mods_last_init_error(),
+                     "optional dependency alias 'core' >=2.0.0, no provider matches (alias-prov-old 1.0.0)") != NULL);
+        stop();
+        const char *both[] = {"alias-prov-a", "alias-prov-old", "alias-opt"};
+        const char *want3[] = {"alias-prov-a", "alias-prov-old", "alias-opt"};
+        start(both, 3);
+        CHECK(order_is(want3, 3) && runtime_mods_failed_count() == 0);
+        stop();
+    }
+    {
+        // Hard conflict through an alias; mismatch/absent stay clear.
+        const char *ids[] = {"alias-prov-a", "alias-conflict"};
+        start(ids, 2);
+        printf("alias conflict: loaded=%d failed=%d err=%s\n", runtime_mods_loaded_count(), runtime_mods_failed_count(),
+               runtime_mods_last_init_error());
+        CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 1);
+        CHECK(strstr(runtime_mods_last_init_error(), "conflicts with alias 'core' (provider alias-prov-a 2.1.0)") != NULL);
+        stop();
+        const char *one[] = {"alias-conflict"};
+        start(one, 1);
+        CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
+        stop();
+        const char *old[] = {"alias-prov-old", "alias-conflict"};
+        start(old, 2);
+        CHECK(runtime_mods_loaded_count() == 2 && runtime_mods_failed_count() == 0);
+        stop();
+    }
+    {
+        // after alias waits for all providers; before alias makes all providers wait for the declarer.
+        const char *ids[] = {"alias-prov-a", "alias-prov-b", "alias-after"};
+        const char *want[] = {"alias-prov-a", "alias-prov-b", "alias-after"};
+        start(ids, 3);
+        printf("alias after: order=[%s,%s,%s] failed=%d\n", runtime_mods_loaded_id(0) ? runtime_mods_loaded_id(0) : "-",
+               runtime_mods_loaded_id(1) ? runtime_mods_loaded_id(1) : "-", runtime_mods_loaded_id(2) ? runtime_mods_loaded_id(2) : "-",
+               runtime_mods_failed_count());
+        CHECK(order_is(want, 3) && runtime_mods_failed_count() == 0);
+        stop();
+        const char *bids[] = {"alias-prov-a", "alias-before", "alias-prov-b"};
+        const char *bwant[] = {"alias-before", "alias-prov-a", "alias-prov-b"};
+        start(bids, 3);
+        printf("alias before: order=[%s,%s,%s] failed=%d\n", runtime_mods_loaded_id(0) ? runtime_mods_loaded_id(0) : "-",
+               runtime_mods_loaded_id(1) ? runtime_mods_loaded_id(1) : "-", runtime_mods_loaded_id(2) ? runtime_mods_loaded_id(2) : "-",
+               runtime_mods_failed_count());
+        CHECK(order_is(bwant, 3) && runtime_mods_failed_count() == 0);
+        stop();
+        // Exact mod id wins for [load_order] after too: alias-prov-b (provides core) is not waited for.
+        const char *eids[] = {"core", "alias-after", "alias-prov-b"};
+        const char *ewant[] = {"core", "alias-after", "alias-prov-b"};
+        start(eids, 3);
+        CHECK(order_is(ewant, 3) && runtime_mods_failed_count() == 0);
+        stop();
+    }
+    {
+        // Required alias whose only matching provider fails init propagates to the dependent.
+        const char *ids[] = {"alias-prov-fail", "alias-req-fail"};
+        start(ids, 2);
+        printf("alias provider failed: loaded=%d failed=%d err=%s\n", runtime_mods_loaded_count(), runtime_mods_failed_count(),
+               runtime_mods_last_init_error());
+        CHECK(runtime_mods_loaded_count() == 0 && runtime_mods_failed_count() == 2);
+        CHECK(strstr(runtime_mods_last_init_error(),
+                     "required dependency alias 'faillib' failed to load (no matching provider loaded; failed: alias-prov-fail 1.0.0)") !=
+              NULL);
+        memset(&b, 0, sizeof b);
+        rm_ui_rows(RM_UI_PAGE_MANAGE, 0, collect, &b);
+        CHECK(row_find(&b, "rm.manage.diag.fail.alias-prov-fail") && row_find(&b, "rm.manage.diag.fail.alias-req-fail"));
+        CHECK(row_find(&b, "rm.manage.diag.fail.alias-req-fail") &&
+              strstr(row_find(&b, "rm.manage.diag.fail.alias-req-fail")->title, "failed to load") != NULL);
+        stop();
+    }
+
+    // ---- load-order/dependency cycle diagnostics: participants + one edge per participant ----
+    {
+        const char *ids[] = {"dep-cycle-a", "dep-cycle-b", "dep-lib"};
+        start(ids, 3);
+        printf("required cycle: loaded=%d failed=%d err=%s\n", runtime_mods_loaded_count(), runtime_mods_failed_count(),
+               runtime_mods_last_init_error());
+        CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 2);
+        CHECK(strstr(runtime_mods_last_init_error(), "dependency/load-order cycle among: dep-cycle-a, dep-cycle-b") != NULL);
+        CHECK(strstr(runtime_mods_last_init_error(), "dep-cycle-a requires dep-cycle-b") != NULL);
+        CHECK(strstr(runtime_mods_last_init_error(), "dep-cycle-b requires dep-cycle-a") != NULL);
+        stop();
+    }
+    {
+        const char *ids[] = {"alias-cycle-a", "alias-cycle-b"};
+        start(ids, 2);
+        printf("alias-after cycle: loaded=%d failed=%d err=%s\n", runtime_mods_loaded_count(), runtime_mods_failed_count(),
+               runtime_mods_last_init_error());
+        CHECK(runtime_mods_loaded_count() == 0 && runtime_mods_failed_count() == 2);
+        CHECK(strstr(runtime_mods_last_init_error(), "dependency/load-order cycle among: alias-cycle-a, alias-cycle-b") != NULL);
+        CHECK(strstr(runtime_mods_last_init_error(), "alias-cycle-a after alias 'cyc-b' -> alias-cycle-b") != NULL);
+        CHECK(strstr(runtime_mods_last_init_error(), "alias-cycle-b after alias 'cyc-a' -> alias-cycle-a") != NULL);
+        stop();
+    }
+    {
+        const char *ids[] = {"before-cycle-a", "before-cycle-b"};
+        start(ids, 2);
+        printf("before cycle: loaded=%d failed=%d err=%s\n", runtime_mods_loaded_count(), runtime_mods_failed_count(),
+               runtime_mods_last_init_error());
+        CHECK(runtime_mods_loaded_count() == 0 && runtime_mods_failed_count() == 2);
+        CHECK(strstr(runtime_mods_last_init_error(), "before-cycle-a before before-cycle-b") != NULL);
+        CHECK(strstr(runtime_mods_last_init_error(), "before-cycle-b before before-cycle-a") != NULL);
+        stop();
+    }
+    {
+        const char *ids[] = {"opt-cycle-a", "opt-cycle-b"};
+        start(ids, 2);
+        printf("optional cycle: loaded=%d failed=%d err=%s\n", runtime_mods_loaded_count(), runtime_mods_failed_count(),
+               runtime_mods_last_init_error());
+        CHECK(runtime_mods_loaded_count() == 0 && runtime_mods_failed_count() == 2);
+        CHECK(strstr(runtime_mods_last_init_error(), "opt-cycle-a optional opt-cycle-b") != NULL);
+        CHECK(strstr(runtime_mods_last_init_error(), "opt-cycle-b optional opt-cycle-a") != NULL);
+        stop();
+    }
+    {
+        // A pending mod with no outgoing edge (held only by another mod's before) still appears in the edge list.
+        const char *ids[] = {"before-tail", "before-cycle-a", "before-cycle-b"};
+        start(ids, 3);
+        printf("before cycle tail: loaded=%d failed=%d err=%s\n", runtime_mods_loaded_count(), runtime_mods_failed_count(),
+               runtime_mods_last_init_error());
+        CHECK(runtime_mods_loaded_count() == 0 && runtime_mods_failed_count() == 3);
+        CHECK(strstr(runtime_mods_last_init_error(),
+                     "dependency/load-order cycle among: before-tail, before-cycle-a, before-cycle-b") != NULL);
+        CHECK(strstr(runtime_mods_last_init_error(), "before-cycle-a before before-tail") != NULL);
+        CHECK(strstr(runtime_mods_last_init_error(), "before-cycle-a before before-cycle-b") != NULL);
+        CHECK(strstr(runtime_mods_last_init_error(), "before-cycle-b before before-cycle-a") != NULL);
+        // The edge is listed once, not duplicated by the incoming-edge fallback.
+        const char *e = runtime_mods_last_init_error();
+        const char *first = strstr(e, "before-cycle-a before before-tail");
+        CHECK(first && strstr(first + 1, "before-cycle-a before before-tail") == NULL);
+        stop();
+    }
+    {
+        // An unrelated mod blocked by the cycle fails with the same list (historical behavior).
+        const char *ids[] = {"dep-cycle-a", "dep-cycle-b", "cyc-tail", "dep-lib"};
+        start(ids, 4);
+        printf("cycle tail: loaded=%d failed=%d err=%s\n", runtime_mods_loaded_count(), runtime_mods_failed_count(),
+               runtime_mods_last_init_error());
+        CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 3);
+        CHECK(strstr(runtime_mods_last_init_error(), "dependency/load-order cycle among: dep-cycle-a, dep-cycle-b, cyc-tail") != NULL);
+        CHECK(strstr(runtime_mods_last_init_error(), "dep-cycle-a requires dep-cycle-b") != NULL);
+        CHECK(strstr(runtime_mods_last_init_error(), "cyc-tail after dep-cycle-a") != NULL);
+        memset(&b, 0, sizeof b);
+        rm_ui_rows(RM_UI_PAGE_MANAGE, 0, collect, &b);
+        const RmUiRow *tail = row_find(&b, "rm.manage.diag.fail.cyc-tail");
+        CHECK(tail && strstr(tail->title, "cycle") != NULL);
+        CHECK(tail && strstr(tail->help, "fix: break the dependency/load-order cycle") != NULL);
+        stop();
+    }
+
+    // ---- recommends / suggests / soft_conflicts: never fail, advisory rows + startup logs ----
+    {
+        const char *ids[] = {"rec-missing"};
+        start(ids, 1);
+        CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
+        CHECK(runtime_mods_last_init_error()[0] == 0);
+        memset(&b, 0, sizeof b);
+        rm_ui_rows(RM_UI_PAGE_MANAGE, 0, collect, &b);
+        const RmUiRow *w = row_find(&b, "rm.manage.diag.warn.rec-missing.0");
+        CHECK(w && strstr(w->title, "recommends not-installed >=1.0.0") != NULL);
+        CHECK(w && strstr(w->title, "not installed (no provider)") != NULL && strstr(w->help, "fix:") != NULL);
+        const RmUiRow *hdr = row_find(&b, "rm.manage.hdr.rec-missing");
+        CHECK(hdr && strstr(hdr->help, "recommends not-installed >=1.0.0") != NULL && strstr(hdr->help, "advisory:") != NULL);
+        const RmUiRow *dr = row_find(&b, "rm.manage.dep.rec-missing.0");
+        CHECK(dr && strstr(dr->title, "recommends not-installed >=1.0.0 -> not installed (advisory)") != NULL);
+        CHECK(!row_find(&b, "rm.manage.diag.fail.rec-missing") && !row_find(&b, "rm.manage.last_error"));
+        stop();
+    }
+    {
+        // recommends a disabled mod: advisory only, no failure.
+        const char *ids[] = {"rec-disabled"};
+        start(ids, 1);
+        CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
+        memset(&b, 0, sizeof b);
+        rm_ui_rows(RM_UI_PAGE_MANAGE, 0, collect, &b);
+        const RmUiRow *w = row_find(&b, "rm.manage.diag.warn.rec-disabled.0");
+        CHECK(w && strstr(w->title, "recommends dep-lib >=2.0.0") != NULL && strstr(w->title, "not enabled (disabled in enabled.txt)") != NULL);
+        const RmUiRow *dr = row_find(&b, "rm.manage.dep.rec-disabled.0");
+        CHECK(dr && strstr(dr->title, "recommends dep-lib >=2.0.0 -> not enabled (advisory)") != NULL);
+        stop();
+    }
+    {
+        // recommends present but version-mismatched: advisory only.
+        const char *ids[] = {"rec-mismatch", "dep-lib"};
+        start(ids, 2);
+        CHECK(runtime_mods_loaded_count() == 2 && runtime_mods_failed_count() == 0);
+        CHECK(runtime_mods_last_init_error()[0] == 0);
+        memset(&b, 0, sizeof b);
+        rm_ui_rows(RM_UI_PAGE_MANAGE, 0, collect, &b);
+        const RmUiRow *w = row_find(&b, "rm.manage.diag.warn.rec-mismatch.0");
+        CHECK(w && strstr(w->title, "recommends dep-lib >=9.0.0") != NULL);
+        CHECK(w && strstr(w->title, "version mismatch: needs >=9.0.0, found dep-lib 2.1.0") != NULL && strstr(w->help, "fix:") != NULL);
+        const RmUiRow *dr = row_find(&b, "rm.manage.dep.rec-mismatch.0");
+        CHECK(dr && strstr(dr->title, "recommends dep-lib >=9.0.0 -> version mismatch (advisory): needs >=9.0.0, found 2.1.0") != NULL);
+        stop();
+    }
+    {
+        // recommends satisfied: no advisory row; dep row shows ok.
+        const char *ids[] = {"rec-ok", "dep-lib"};
+        start(ids, 2);
+        CHECK(runtime_mods_loaded_count() == 2 && runtime_mods_failed_count() == 0);
+        memset(&b, 0, sizeof b);
+        rm_ui_rows(RM_UI_PAGE_MANAGE, 0, collect, &b);
+        CHECK(!row_find(&b, "rm.manage.diag.warn.rec-ok.0"));
+        const RmUiRow *dr = row_find(&b, "rm.manage.dep.rec-ok.0");
+        CHECK(dr && strstr(dr->title, "recommends dep-lib >=2.0.0 -> ok 2.1.0") != NULL);
+        const RmUiRow *hdr = row_find(&b, "rm.manage.hdr.rec-ok");
+        CHECK(hdr && strstr(hdr->help, "advisory:") == NULL);
+        stop();
+    }
+    {
+        // suggests: missing and mismatched are hints only; satisfied produces no advisory.
+        const char *one[] = {"sug-missing"};
+        start(one, 1);
+        CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
+        memset(&b, 0, sizeof b);
+        rm_ui_rows(RM_UI_PAGE_MANAGE, 0, collect, &b);
+        const RmUiRow *w = row_find(&b, "rm.manage.diag.warn.sug-missing.0");
+        CHECK(w && strstr(w->title, "suggests not-installed *") != NULL && strstr(w->title, "not installed (no provider) (hint)") != NULL);
+        CHECK(w && strstr(w->help, "fix:") != NULL);
+        const RmUiRow *dr = row_find(&b, "rm.manage.dep.sug-missing.0");
+        CHECK(dr && strstr(dr->title, "suggests not-installed * -> not installed (hint)") != NULL);
+        stop();
+        const char *bad[] = {"sug-mismatch", "dep-lib"};
+        start(bad, 2);
+        CHECK(runtime_mods_loaded_count() == 2 && runtime_mods_failed_count() == 0);
+        memset(&b, 0, sizeof b);
+        rm_ui_rows(RM_UI_PAGE_MANAGE, 0, collect, &b);
+        const RmUiRow *mw = row_find(&b, "rm.manage.diag.warn.sug-mismatch.0");
+        CHECK(mw && strstr(mw->title, "suggests dep-lib >=9.0.0") != NULL && strstr(mw->title, "(hint)") != NULL);
+        const RmUiRow *mdr = row_find(&b, "rm.manage.dep.sug-mismatch.0");
+        CHECK(mdr && strstr(mdr->title, "suggests dep-lib >=9.0.0 -> version mismatch (hint): needs >=9.0.0, found 2.1.0") != NULL);
+        stop();
+        const char *ok[] = {"sug-ok", "dep-lib"};
+        start(ok, 2);
+        CHECK(runtime_mods_loaded_count() == 2 && runtime_mods_failed_count() == 0);
+        memset(&b, 0, sizeof b);
+        rm_ui_rows(RM_UI_PAGE_MANAGE, 0, collect, &b);
+        CHECK(!row_find(&b, "rm.manage.diag.warn.sug-ok.0"));
+        const RmUiRow *odr = row_find(&b, "rm.manage.dep.sug-ok.0");
+        CHECK(odr && strstr(odr->title, "suggests dep-lib >=2.0.0 -> ok 2.1.0") != NULL);
+        stop();
+    }
+    {
+        // soft conflict: warning only, load continues; absent/disabled/mismatch produce no advisory.
+        const char *ids[] = {"soft-conflict", "dep-lib"};
+        start(ids, 2);
+        printf("soft conflict: loaded=%d failed=%d err=\"%s\"\n", runtime_mods_loaded_count(), runtime_mods_failed_count(),
+               runtime_mods_last_init_error());
+        CHECK(runtime_mods_loaded_count() == 2 && runtime_mods_failed_count() == 0);
+        CHECK(runtime_mods_last_init_error()[0] == 0);
+        memset(&b, 0, sizeof b);
+        rm_ui_rows(RM_UI_PAGE_MANAGE, 0, collect, &b);
+        const RmUiRow *w = row_find(&b, "rm.manage.diag.warn.soft-conflict.0");
+        CHECK(w && strstr(w->title, "soft-conflicts dep-lib >=2.0.0") != NULL);
+        CHECK(w && strstr(w->title, "soft conflict with dep-lib 2.1.0") != NULL && strstr(w->help, "fix:") != NULL);
+        const RmUiRow *hdr = row_find(&b, "rm.manage.hdr.soft-conflict");
+        CHECK(hdr && strstr(hdr->help, "soft-conflicts dep-lib >=2.0.0: SOFT CONFLICT with dep-lib 2.1.0 (warning)") != NULL);
+        const RmUiRow *dr = row_find(&b, "rm.manage.dep.soft-conflict.0");
+        CHECK(dr && strstr(dr->title, "soft-conflicts dep-lib >=2.0.0 -> SOFT CONFLICT with dep-lib 2.1.0 (warning)") != NULL);
+        CHECK(!row_find(&b, "rm.manage.diag.fail.soft-conflict") && !row_find(&b, "rm.manage.last_error"));
+        stop();
+        const char *one[] = {"soft-conflict"};
+        start(one, 1);
+        CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
+        memset(&b, 0, sizeof b);
+        rm_ui_rows(RM_UI_PAGE_MANAGE, 0, collect, &b);
+        CHECK(!row_find(&b, "rm.manage.diag.warn.soft-conflict.0"));
+        const RmUiRow *cdr = row_find(&b, "rm.manage.dep.soft-conflict.0");
+        CHECK(cdr && strstr(cdr->title, "soft-conflicts dep-lib >=2.0.0 -> clear (dep-lib 2.1.0 is disabled)") != NULL);
+        stop();
+    }
+    {
+        // One mod with all three advisory tiers: deterministic .0/.1/.2 rows in manifest order.
+        const char *ids[] = {"advisory-multi", "dep-lib", "soft-other"};
+        start(ids, 3);
+        CHECK(runtime_mods_loaded_count() == 3 && runtime_mods_failed_count() == 0);
+        CHECK(runtime_mods_last_init_error()[0] == 0);
+        memset(&b, 0, sizeof b);
+        rm_ui_rows(RM_UI_PAGE_MANAGE, 0, collect, &b);
+        const RmUiRow *w0 = row_find(&b, "rm.manage.diag.warn.advisory-multi.0");
+        const RmUiRow *w1 = row_find(&b, "rm.manage.diag.warn.advisory-multi.1");
+        const RmUiRow *w2 = row_find(&b, "rm.manage.diag.warn.advisory-multi.2");
+        CHECK(w0 && strstr(w0->title, "recommends not-installed *") != NULL);
+        CHECK(w1 && strstr(w1->title, "suggests dep-lib >=9.0.0") != NULL);
+        CHECK(w2 && strstr(w2->title, "soft-conflicts soft-other >=1.0.0") != NULL);
+        CHECK(!row_find(&b, "rm.manage.diag.warn.advisory-multi.3"));
+        const RmUiRow *sum = row_find(&b, "rm.manage.diag.summary");
+        CHECK(sum && strstr(sum->help, "loaded=3 failed=0 skipped=") != NULL && strstr(sum->help, "advisories=3") != NULL);
+        const RmUiRow *hdr = row_find(&b, "rm.manage.hdr.advisory-multi");
+        CHECK(hdr && strstr(hdr->help, "advisory: recommends not-installed *: not installed (no provider); suggests dep-lib >=9.0.0: version mismatch") != NULL);
+        stop();
+    }
+    {
+        // Alias advisory: recommends a disabled alias provider -> advisory; enabled matching provider -> satisfied.
+        const char *one[] = {"alias-rec"};
+        start(one, 1);
+        CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
+        memset(&b, 0, sizeof b);
+        rm_ui_rows(RM_UI_PAGE_MANAGE, 0, collect, &b);
+        const RmUiRow *w = row_find(&b, "rm.manage.diag.warn.alias-rec.0");
+        CHECK(w && strstr(w->title, "recommends corelib >=2.0.0") != NULL);
+        CHECK(w && strstr(w->title, "not enabled (alias 'corelib'; provider disabled: alias-prov-a 2.1.0)") != NULL);
+        const RmUiRow *dr = row_find(&b, "rm.manage.dep.alias-rec.0");
+        CHECK(dr && strstr(dr->title, "recommends corelib >=2.0.0 -> not enabled (advisory; alias 'corelib' provider disabled: alias-prov-a 2.1.0)") !=
+                       NULL);
+        stop();
+        const char *ids[] = {"alias-prov-a", "alias-rec"};
+        start(ids, 2);
+        CHECK(runtime_mods_loaded_count() == 2 && runtime_mods_failed_count() == 0);
+        memset(&b, 0, sizeof b);
+        rm_ui_rows(RM_UI_PAGE_MANAGE, 0, collect, &b);
+        CHECK(!row_find(&b, "rm.manage.diag.warn.alias-rec.0"));
+        const RmUiRow *odr = row_find(&b, "rm.manage.dep.alias-rec.0");
+        CHECK(odr && strstr(odr->title, "recommends corelib >=2.0.0 -> ok 2.1.0 (provider alias-prov-a)") != NULL);
+        stop();
+    }
+    {
+        // Alias soft conflict: warning only.
+        const char *ids[] = {"alias-soft", "alias-prov-a"};
+        start(ids, 2);
+        CHECK(runtime_mods_loaded_count() == 2 && runtime_mods_failed_count() == 0);
+        CHECK(runtime_mods_last_init_error()[0] == 0);
+        memset(&b, 0, sizeof b);
+        rm_ui_rows(RM_UI_PAGE_MANAGE, 0, collect, &b);
+        const RmUiRow *w = row_find(&b, "rm.manage.diag.warn.alias-soft.0");
+        CHECK(w && strstr(w->title, "soft-conflicts core >=2.0.0") != NULL);
+        CHECK(w && strstr(w->title, "soft conflict with alias 'core' (provider alias-prov-a 2.1.0)") != NULL);
+        const RmUiRow *dr = row_find(&b, "rm.manage.dep.alias-soft.0");
+        CHECK(dr && strstr(dr->title, "soft-conflicts core >=2.0.0 -> SOFT CONFLICT with alias 'core' (provider alias-prov-a 2.1.0) (warning)") !=
+                       NULL);
+        stop();
+    }
+
+    // ---- manifest validation: duplicate/bad provides, cross-tier duplicates, unknown load_order key, bad ranges ----
+    {
+        const char *bad[] = {"bad-provides-name", "bad-provides-dup", "bad-provides-own", "bad-provides-empty",
+                             "bad-cross-dup", "bad-order-key", "bad-rec-range", "bad-rec-id"};
+        start(bad, 8);
+        printf("bad tier manifests: loaded=%d failed=%d last=%s\n", runtime_mods_loaded_count(), runtime_mods_failed_count(),
+               runtime_mods_last_init_error());
+        CHECK(runtime_mods_loaded_count() == 0 && runtime_mods_failed_count() == 8);
+        memset(&b, 0, sizeof b);
+        rm_ui_rows(RM_UI_PAGE_MANAGE, 0, collect, &b);
+        static const char *const expect[][2] = {
+            {"bad-provides-name", "bad provides alias 'bad/alias' in [mod] provides"},
+            {"bad-provides-dup", "duplicate provides alias 'dup'"},
+            {"bad-provides-own", "provides alias 'bad-provides-own' duplicates mod id"},
+            {"bad-provides-empty", "empty [mod] provides"},
+            {"bad-cross-dup", "duplicate dependency entry 'dep-lib'"},
+            {"bad-order-key", "unknown [load_order] key 'sideways'"},
+            {"bad-rec-range", "bad version range for 'dep-lib' ('>=oops')"},
+            {"bad-rec-id", "[recommends] bad mod id 'bad/id'"},
+        };
+        for (size_t i = 0; i < sizeof expect / sizeof expect[0]; i++) {
+            char rid[96];
+            snprintf(rid, sizeof rid, "rm.manage.diag.fail.%s", expect[i][0]);
+            const RmUiRow *r = row_find(&b, rid);
+            printf("  %s -> %s\n", rid, r ? r->title : "(missing)");
+            CHECK(r && strstr(r->title, expect[i][1]) != NULL);
+            CHECK(r && strstr(r->help, "fix:") != NULL);
+        }
+        stop();
+    }
+
+    // ---- F1 diagnostics summary + startup log capture ----
+    {
+        const char *log_path = "obj/runtime-mod-test/init-diag.log";
+        remove(log_path);
+        int captured = capture_log_begin(log_path);
+        const char *ids[] = {"rec-missing", "dep-lib", "soft-conflict", "dep-missing"};
+        start(ids, 4);
+        capture_log_end();
+        printf("diag scenario: loaded=%d failed=%d last=%s captured=%d\n", runtime_mods_loaded_count(), runtime_mods_failed_count(),
+               runtime_mods_last_init_error(), captured);
+        CHECK(runtime_mods_loaded_count() == 3 && runtime_mods_failed_count() == 1);
+        CHECK(strstr(runtime_mods_last_init_error(), "required dependency 'not-there' is not enabled") != NULL);
+        memset(&b, 0, sizeof b);
+        rm_ui_rows(RM_UI_PAGE_MANAGE, 0, collect, &b);
+        const RmUiRow *sum = row_find(&b, "rm.manage.diag.summary");
+        CHECK(sum && strstr(sum->help, "loaded=3 failed=1 skipped=") != NULL && strstr(sum->help, "advisories=2") != NULL);
+        const RmUiRow *fail = row_find(&b, "rm.manage.diag.fail.dep-missing");
+        CHECK(fail && strstr(fail->title, "dep-missing: required dependency 'not-there' is not enabled") != NULL);
+        CHECK(fail && strstr(fail->help, "fix: enable the missing dependency") != NULL);
+        CHECK(fail && strstr(fail->help, "reason:") != NULL);
+        const RmUiRow *w0 = row_find(&b, "rm.manage.diag.warn.rec-missing.0");
+        const RmUiRow *w1 = row_find(&b, "rm.manage.diag.warn.soft-conflict.0");
+        CHECK(w0 && strstr(w0->title, "recommends not-installed >=1.0.0 - not installed (no provider)") != NULL);
+        CHECK(w0 && strstr(w0->help, "fix:") != NULL);
+        CHECK(w1 && strstr(w1->title, "soft-conflicts dep-lib >=2.0.0 - soft conflict with dep-lib 2.1.0") != NULL);
+        CHECK(!row_find(&b, "rm.manage.diag.warn.dep-lib.0"));
+        // Existing row IDs/help prefixes remain present alongside the new diagnostics rows.
+        CHECK(row_find(&b, "rm.manage.header") && strstr(row_find(&b, "rm.manage.header")->help, "3 loaded, 1 failed") != NULL);
+        CHECK(row_find(&b, "rm.manage.section.mods") && row_find(&b, "rm.manage.section.order") && row_find(&b, "rm.manage.conflicts"));
+        CHECK(row_find(&b, "rm.manage.hdr.dep-missing") && row_find(&b, "rm.manage.diagnostic.dep-missing"));
+        CHECK(row_find(&b, "rm.manage.dep.dep-missing.0") && row_find(&b, "rm.manage.last_error"));
+        CHECK(!row_find(&b, "rm.manage.dep.rec-missing.1"));  // one dep row per declared entry
+        if (captured) {
+            static char log[65536];
+            int n = read_log_file(log_path, log, sizeof log);
+            printf("captured log: %d bytes\n", n);
+            CHECK(n > 0);
+            CHECK(strstr(log, "[rm] Runtime Mods: 3 loaded, 1 failed (Lua ") != NULL);
+            CHECK(strstr(log, "[rm] Runtime Mods summary: 3 loaded, 1 failed, ") != NULL);
+            CHECK(strstr(log, "skipped (disabled)") != NULL && strstr(log, "2 advisory") != NULL);
+            CHECK(strstr(log, "[rm] failed mod dep-missing: required dependency 'not-there' is not enabled") != NULL);
+            CHECK(strstr(log, "(fix: enable the missing dependency") != NULL);
+            CHECK(strstr(log, "[rm] skipped mods (disabled, ") != NULL);
+            CHECK(strstr(log, "[rm] advisory rec-missing: recommends not-installed >=1.0.0: not installed (no provider)") != NULL);
+            CHECK(strstr(log, "[rm] advisory soft-conflict: soft-conflicts dep-lib >=2.0.0: soft conflict with dep-lib 2.1.0") != NULL);
+        } else {
+            printf("stderr log capture unavailable; skipped log-line checks\n");
+        }
+        stop();
+        remove(log_path);
+    }
+}
+
 // The management report and individual settings pages have disjoint contents.
 static void test_mod_panel(void) {
     printf("\n== unified Runtime Mods panel: manifest metadata, dependency status, load order, settings/toggles ==\n");
@@ -1934,9 +3294,966 @@ static void test_native_views(void) {
     abi_case(17, "native_abi_min=14\nnative_abi_max=16", NULL);
     abi_case(17, "native_abi_min=17\nnative_abi_max=13", NULL);
     abi_case(117, "native_abi_min=13\nnative_abi_max=13", "17");
-    abi_case(118, "native_abi_min=17\nnative_abi_max=17", NULL);
+    // ---- v18 negotiation matrix (host max 18; v17 prefix/v13 unchanged) ----
+    abi_case(17, "native_abi_min=17\nnative_abi_max=17", "17");   // explicit 17..17 -> v17 (never auto-upgrades)
+    abi_case(17, "native_abi_min=13\nnative_abi_max=17", "17");   // 13..17 -> v17
+    abi_case(118, "", "18");                                       // export 18..18 -> v18
+    abi_case(218, "native_abi_min=17\nnative_abi_max=17", "18");   // exports win over manifest 17..17 -> v18
+    abi_case(318, "", "18");                                       // export 17..18 -> highest common v18
+    abi_case(318, "native_abi_min=13\nnative_abi_max=18", "18");   // 13..18 -> v18 (export range 17..18)
+    abi_case(18, "native_abi_min=13\nnative_abi_max=18", "18");    // manifest 13..18 -> v18
+    abi_case(18, "native_abi_min=17\nnative_abi_max=18", "18");    // manifest 17..18 -> v18
+    abi_case(18, "native_abi_min=18\nnative_abi_max=18", "18");    // manifest 18..18 -> v18
+    abi_case(18, "native_abi_min=17\nnative_abi_max=17", NULL);    // explicit 17..17 does not reach an 18-only mod
+    abi_case(18, "native_abi_min=13\nnative_abi_max=17", NULL);    // 13..17 does not reach an 18-only mod
+    abi_case(117, "native_abi_min=13\nnative_abi_max=18", "17");   // export 17..17 beats manifest 13..18
+    abi_case(18, "", NULL);                                        // undeclared default {17,13} never gets v18
+    // export 17..18: v18 is tried first; registering host state before failing forbids the v17 retry.
+    {
+        mod("native-test", "kind = native\nnative = abi-418.so\nnative_abi_min=17\nnative_abi_max=18\n", "");
+        const char *ids[] = {"native-test"};
+        start(ids, 1);
+        CHECK(runtime_mods_loaded_count() == 0 && runtime_mods_failed_count() == 1);
+        CHECK(strstr(runtime_mods_last_init_error(), "not retrying older ABI") != NULL);
+        CHECK(strstr(runtime_mods_last_init_error(), "simulated failure after registering host state") != NULL);
+        CHECK(runtime_mods_event_count() == 0);  // event registered before failing was rolled back
+        CHECK(runtime_mods_hook_count() == 0);
+        g_notify_count = 0;
+        runtime_mods_frame(0.016f);
+        CHECK(g_notify_count == 0);  // rolled-back event must not fire
+        stop();
+    }
+    // 19..19 is outside the host range: the error dynamically lists every supported candidate view.
+    abi_case(119, "", NULL);
+    CHECK(strstr(runtime_mods_last_init_error(), "no compatible native ABI") != NULL);
+    CHECK(strstr(runtime_mods_last_init_error(), "v19") != NULL);
+    CHECK(strstr(runtime_mods_last_init_error(), "v13") != NULL);
+    CHECK(strstr(runtime_mods_last_init_error(), "v17") != NULL);
+    CHECK(strstr(runtime_mods_last_init_error(), "v18") != NULL);
 }
 
+// ---- v18 capability / lifecycle / readiness / manifest capability tests ----
+
+static const char *v18_ext(void) {
+#ifdef _WIN32
+    return "dll";
+#else
+    return "so";
+#endif
+}
+
+// Install the native v18 fixture (tests/native_v18_mod.c variants) under mod id "v18".
+static void v18_fixture(const char *lib, const char *extra) {
+    char ini[512];
+    snprintf(ini, sizeof ini, "kind=native\nnative=%s.%s\n%s", lib, v18_ext(), extra ? extra : "");
+    mod("v18", ini, "");
+}
+
+static uint32_t v18_accept_batch(Cpu *cpu, const char *json, uint32_t len) {
+    (void)cpu;
+    (void)json;
+    (void)len;
+    return 0;
+}
+
+static uint32_t v18_reject_batch(Cpu *cpu, const char *json, uint32_t len) {
+    (void)cpu;
+    (void)json;
+    (void)len;
+    rm_host_content_error("v18 batch rejected", 18);
+    return 1;
+}
+
+// Lua mod that tries to claim weapon_piece id from a host.frame event: succeeds only if a failed mod's claim rolled back.
+static void v18_claim_after(uint32_t id) {
+    char lua[512];
+    snprintf(lua, sizeof lua,
+             "assert(rm.event('host.frame', function()\n"
+             "  local ok = rm.content_claim('weapon_piece', %u)\n"
+             "  rm.notify('claim-after', ok and 'ok' or 'taken')\n"
+             "end))\n",
+             id);
+    mod("claim-after", "", lua);
+}
+
+static int v18_state(const char *id, RmModStateV1 *st) {
+    memset(st, 0, sizeof *st);
+    st->size = (uint32_t)sizeof *st;
+    st->version = RM_MOD_STATE_V1;
+    return rm_mod_state_v1(NULL, id, st);
+}
+
+static void test_v18_capabilities_env(void) {
+    printf("\n== v18 capability_query + environment_get (host helpers, native fixture, Lua) ==\n");
+    uint32_t sup = 9, ver = 9, flags = 9;
+    CHECK(rm_host_capability_query(RM_CAP_LIFECYCLE_V1, &sup, &ver, &flags) == 0 && sup == 1 && ver == 1 && flags == 0);
+    CHECK(rm_host_capability_query(RM_CAP_ENVIRONMENT_V1, &sup, &ver, &flags) == 0 && sup == 1 && ver == 1 && flags == 0);
+    CHECK(rm_host_capability_query(RM_CAP_CONTENT32_V1, &sup, &ver, &flags) == 0 && sup == 0 && ver == 0 && flags == 0);
+    CHECK(rm_host_capability_query(RM_CAP_ICON16_V1, &sup, &ver, &flags) == 0 && sup == 0 && ver == 0 && flags == 0);
+    CHECK(rm_host_capability_query(RM_CAP_CONTENT32_CATALOG_V1, &sup, &ver, &flags) == 0 && sup == 1 && ver == 1 && flags == 0);
+    // default build (no EFFEKSEER export): render.effects unsupported; a host exporting rm_native_effects_v1 answers 1/1/flags=1.
+    CHECK(rm_host_capability_query(RM_CAP_RENDER_EFFECTS_V1, &sup, &ver, &flags) == 0 && sup == 0 && ver == 0 && flags == 0);
+    CHECK(rm_host_capability_query(0x9999u, &sup, &ver, &flags) == 0 && sup == 0 && ver == 0 && flags == 0);
+    CHECK(rm_host_capability_query(0u, &sup, &ver, &flags) == 0 && sup == 0 && ver == 0 && flags == 0);
+    // The native fixture validates capability_query (six known IDs, unknown, invalid size/version/flags/NULL -> -1)
+    // and environment_get (client/0, invalid size/version/NULL -> -1) from inside rmod_init.
+    v18_fixture("v18", "");
+    {
+        const char *ids[] = {"v18"};
+        g_notify_count = 0;
+        start(ids, 1);
+        printf("v18 fixture: loaded=%d failed=%d err=%s notify=%d '%s/%s'\n", runtime_mods_loaded_count(),
+               runtime_mods_failed_count(), runtime_mods_last_init_error(), g_notify_count, g_notice_title, g_notice_text);
+        CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
+        CHECK(g_notify_count == 2 && !strcmp(g_notice_title, "native-v18") && !strcmp(g_notice_text, "ready"));
+        CHECK(rm_host_stage() == RM_STAGE_READY);
+        stop();
+    }
+    // Lua rm.capability / rm.capability_flags: 1/1 + 1/1 + 1/1 (0x0006 U28a) + 0/0 placeholders (0x0003/0x0004),
+    // unknown and invalid args answer 0 (no error).
+    mod("cap-lua", "",
+        "assert(rm.capability(0x0001) == 1 and rm.capability_flags(0x0001) == 0, 'lifecycle')\n"
+        "assert(rm.capability(0x0002) == 1 and rm.capability_flags(0x0002) == 0, 'environment')\n"
+        "assert(rm.capability(0x0003) == 0 and rm.capability_flags(0x0003) == 0, 'content32')\n"
+        "assert(rm.capability(0x0004) == 0 and rm.capability_flags(0x0004) == 0, 'icon16')\n"
+        "assert(rm.capability(0x0005) == 0 and rm.capability_flags(0x0005) == 0, 'effects')\n"
+        "assert(rm.capability(0x0006) == 1 and rm.capability_flags(0x0006) == 0, 'content32.catalog')\n"
+        "assert(rm.capability(0x9999) == 0 and rm.capability_flags(0x9999) == 0, 'unknown')\n"
+        "assert(rm.capability(0) == 0 and rm.capability_flags(0) == 0, 'zero')\n"
+        "assert(rm.capability(-1) == 0 and rm.capability('x') == 0 and rm.capability() == 0, 'invalid')\n"
+        "rm.notify('cap-lua', 'ok')\n");
+    {
+        const char *ids[] = {"cap-lua"};
+        g_notify_count = 0;
+        start(ids, 1);
+        printf("cap-lua: loaded=%d failed=%d err=%s\n", runtime_mods_loaded_count(), runtime_mods_failed_count(),
+               runtime_mods_last_init_error());
+        CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
+        CHECK(g_notify_count == 1 && !strcmp(g_notice_title, "cap-lua") && !strcmp(g_notice_text, "ok"));
+        stop();
+    }
+}
+
+static void test_v18_lifecycle_native(void) {
+    printf("\n== v18 lifecycle stages/hooks + readiness (native fixture) ==\n");
+    RmModStateV1 st;
+    int state = -1, stage = -1;
+    char reason[128] = "x";
+    CHECK(rm_host_stage() == RM_STAGE_PRE_REGISTER);
+    CHECK(rm_mod_ready_v1(NULL, "v18") == 0);
+    CHECK(v18_state("v18", &st) == 0 && st.state == RM_MOD_STATE_ABSENT && st.stage == RM_STAGE_PRE_REGISTER && st.reason[0] == 0);
+    CHECK(rm_host_mod_state("v18", &state, &stage, reason, sizeof reason) == 0 && state == RM_MOD_STATE_ABSENT &&
+          stage == RM_STAGE_PRE_REGISTER && reason[0] == 0);
+    CHECK(rm_host_mod_state(NULL, &state, &stage, reason, sizeof reason) == -1);
+    // 1) no content batch: SETUP then READY fire during runtime_mods_init; each hook fires once.
+    v18_fixture("v18", "");
+    {
+        const char *ids[] = {"v18"};
+        g_notify_count = 0;
+        start(ids, 1);
+        CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
+        CHECK(g_notify_count == 2 && !strcmp(g_notice_title, "native-v18") && !strcmp(g_notice_text, "ready"));
+        CHECK(rm_host_stage() == RM_STAGE_READY);
+        CHECK(rm_host_mod_ready("v18") == 1 && rm_mod_ready_v1(NULL, "v18") == 1);
+        CHECK(v18_state("v18", &st) == 0 && st.state == RM_MOD_STATE_READY && st.stage == RM_STAGE_READY && st.reason[0] == 0);
+        CHECK(rm_host_mod_state("v18", &state, &stage, reason, sizeof reason) == 0 && state == RM_MOD_STATE_READY &&
+              stage == RM_STAGE_READY && reason[0] == 0);
+        CHECK(!runtime_mods_content_pending());
+        runtime_mods_frame(0.016f);
+        runtime_mods_frame(0.016f);
+        runtime_mods_content_drain(NULL, NULL);
+        CHECK(g_notify_count == 2);  // SETUP/READY hooks are one-shot
+        stop();
+        CHECK(g_notify_count == 3 && !strcmp(g_notice_title, "native-v18") && !strcmp(g_notice_text, "shutdown"));
+        CHECK(rm_host_stage() == RM_STAGE_PRE_REGISTER);
+        CHECK(rm_mod_ready_v1(NULL, "v18") == 0);
+        CHECK(v18_state("v18", &st) == 0 && st.state == RM_MOD_STATE_ABSENT && st.stage == RM_STAGE_PRE_REGISTER);
+        stop();
+        CHECK(g_notify_count == 3);  // second shutdown is a no-op
+    }
+    // 2) pending content batch: SETUP fires during init, READY only after drain; readiness/state follow the stage.
+    v18_fixture("v18-content", "");
+    {
+        const char *ids[] = {"v18"};
+        g_notify_count = 0;
+        start(ids, 1);
+        CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
+        CHECK(runtime_mods_content_pending() == 1);
+        CHECK(rm_host_stage() == RM_STAGE_SETUP);
+        CHECK(g_notify_count == 1 && !strcmp(g_notice_title, "native-v18") && !strcmp(g_notice_text, "setup"));
+        CHECK(rm_mod_ready_v1(NULL, "v18") == 0 && rm_host_mod_ready("v18") == 0);
+        CHECK(v18_state("v18", &st) == 0 && st.state == RM_MOD_STATE_SETUP && st.stage == RM_STAGE_SETUP && st.reason[0] == 0);
+        runtime_mods_content_drain(NULL, v18_accept_batch);
+        CHECK(runtime_mods_content_pending() == 0 && rm_host_stage() == RM_STAGE_READY);
+        CHECK(g_notify_count == 2 && !strcmp(g_notice_text, "ready"));
+        CHECK(rm_mod_ready_v1(NULL, "v18") == 1 && rm_host_mod_ready("v18") == 1);
+        CHECK(v18_state("v18", &st) == 0 && st.state == RM_MOD_STATE_READY && st.stage == RM_STAGE_READY);
+        runtime_mods_content_drain(NULL, v18_accept_batch);
+        CHECK(g_notify_count == 2);  // READY not refired by later drains
+        stop();
+        CHECK(g_notify_count == 3 && !strcmp(g_notice_text, "shutdown"));
+    }
+    // 3) rejected content batch: global stage still becomes READY, but the mod is FAILED/not ready with a reason.
+    v18_fixture("v18-content", "");
+    {
+        const char *ids[] = {"v18"};
+        g_notify_count = 0;
+        start(ids, 1);
+        CHECK(runtime_mods_content_pending() == 1 && rm_host_stage() == RM_STAGE_SETUP);
+        CHECK(rm_mod_ready_v1(NULL, "v18") == 0);
+        runtime_mods_content_drain(NULL, v18_reject_batch);
+        CHECK(runtime_mods_content_pending() == 0 && rm_host_stage() == RM_STAGE_READY);
+        CHECK(g_notify_count == 2 && !strcmp(g_notice_text, "ready"));  // READY hook still fires; mod reports failure
+        CHECK(rm_mod_ready_v1(NULL, "v18") == 0 && rm_host_mod_ready("v18") == 0);
+        CHECK(v18_state("v18", &st) == 0 && st.state == RM_MOD_STATE_FAILED && st.stage == RM_STAGE_READY);
+        CHECK(strstr(st.reason, "v18 batch rejected") != NULL);
+        stop();
+    }
+}
+
+static void test_v18_lifecycle_lua(void) {
+    printf("\n== v18 lifecycle hooks + readiness (Lua) ==\n");
+    RmModStateV1 st;
+    // Lua stage hooks: init-time stage/state/capability view; setup -> ready -> shutdown once; invalid args.
+    mod("lua-life", "",
+        "assert(rm.stage() == 'register', 'init stage='..tostring(rm.stage()))\n"
+        "assert(rm.mod_state('lua-life') == 'registering')\n"
+        "assert(rm.mod_ready('lua-life') == false)\n"
+        "assert(rm.capability(0x0001) == 1 and rm.capability_flags(0x0001) == 0)\n"
+        "assert(rm.capability(0x0002) == 1 and rm.capability_flags(0x0002) == 0)\n"
+        "assert(rm.capability(0x0003) == 0 and rm.capability(0x0004) == 0 and rm.capability(0x9999) == 0)\n"
+        "local hs, err = rm.on_stage('setup', function(st)\n"
+        "  assert(st == 'setup' and rm.stage() == 'setup', 'setup stage')\n"
+        "  assert(rm.mod_state('lua-life') == 'setup')\n"
+        "  assert(rm.mod_ready('lua-life') == false)\n"
+        "  rm.notify('lua-stage', 'setup')\n"
+        "end)\n"
+        "assert(hs, err)\n"
+        "local hr, er = rm.on_stage('ready', function(st)\n"
+        "  assert(st == 'ready' and rm.stage() == 'ready', 'ready stage')\n"
+        "  assert(rm.mod_state('lua-life') == 'ready')\n"
+        "  assert(rm.mod_ready('lua-life') == true)\n"
+        "  rm.notify('lua-stage', 'ready')\n"
+        "end)\n"
+        "assert(hr, er)\n"
+        "local hd, ed = rm.on_stage('shutdown', function(st)\n"
+        "  assert(st == 'shutdown' and rm.stage() == 'shutdown', 'shutdown stage')\n"
+        "  assert(rm.mod_ready('lua-life') == false)\n"
+        "  assert(rm.mod_state('lua-life') == 'setup', 'active non-ready state during shutdown')\n"
+        "  rm.notify('lua-stage', 'shutdown')\n"
+        "end)\n"
+        "assert(hd, ed)\n"
+        "local bad, berr = rm.on_stage('bogus', function() end)\n"
+        "assert(bad == nil and berr ~= nil, 'bad stage accepted')\n"
+        "bad, berr = rm.on_stage('setup', 'not-a-function')\n"
+        "assert(bad == nil and berr ~= nil, 'bad callback accepted')\n"
+        "assert(not rm.stage_hook_remove(99999))\n"
+        "assert(not rm.stage_hook_remove(0))\n");
+    {
+        const char *ids[] = {"lua-life"};
+        g_notify_count = 0;
+        start(ids, 1);
+        printf("lua-life: loaded=%d failed=%d err=%s notify=%d '%s/%s'\n", runtime_mods_loaded_count(),
+               runtime_mods_failed_count(), runtime_mods_last_init_error(), g_notify_count, g_notice_title, g_notice_text);
+        CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
+        CHECK(g_notify_count == 2 && !strcmp(g_notice_title, "lua-stage") && !strcmp(g_notice_text, "ready"));
+        CHECK(rm_host_stage() == RM_STAGE_READY);
+        CHECK(rm_mod_ready_v1(NULL, "lua-life") == 1);
+        CHECK(v18_state("lua-life", &st) == 0 && st.state == RM_MOD_STATE_READY && st.stage == RM_STAGE_READY);
+        stop();
+        CHECK(g_notify_count == 3 && !strcmp(g_notice_title, "lua-stage") && !strcmp(g_notice_text, "shutdown"));
+        CHECK(rm_mod_ready_v1(NULL, "lua-life") == 0);
+    }
+    // on_stage after init (from a runtime event) is rejected with "only during mod init".
+    mod("lua-late-stage", "",
+        "assert(rm.event('host.frame', function()\n"
+        "  local h, err = rm.on_stage('ready', function() end)\n"
+        "  assert(h == nil and err and string.find(err, 'only during mod init', 1, true), 'late on_stage accepted: '..tostring(err))\n"
+        "  rm.notify('lua-late-stage', 'ok')\n"
+        "end))\n");
+    {
+        const char *ids[] = {"lua-late-stage"};
+        g_notify_count = 0;
+        start(ids, 1);
+        CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
+        runtime_mods_frame(0.016f);
+        CHECK(g_notify_count == 1 && !strcmp(g_notice_title, "lua-late-stage") && !strcmp(g_notice_text, "ok"));
+        stop();
+    }
+    // Errors in Lua stage callbacks are contained/logged; later hooks still fire; the mod stays healthy.
+    mod("lua-stage-err", "",
+        "assert(rm.on_stage('setup', function() rm.notify('lua-stage-err', 'setup') end))\n"
+        "assert(rm.on_stage('setup', function() error('setup boom') end))\n"
+        "assert(rm.on_stage('ready', function() error('ready boom') end))\n"
+        "assert(rm.on_stage('ready', function() rm.notify('lua-stage-err', 'ready') end))\n");
+    {
+        const char *ids[] = {"lua-stage-err"};
+        const char *log_path = "obj/runtime-mod-test/v18-stage-err.log";
+        remove(log_path);
+        int captured = capture_log_begin(log_path);
+        g_notify_count = 0;
+        start(ids, 1);
+        capture_log_end();
+        CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
+        CHECK(g_notify_count == 2 && !strcmp(g_notice_title, "lua-stage-err") && !strcmp(g_notice_text, "ready"));
+        CHECK(rm_mod_ready_v1(NULL, "lua-stage-err") == 1);
+        CHECK(runtime_mods_error_count("lua-stage-err") == 0);  // stage callback errors do not poison the mod
+        if (captured) {
+            static char log[65536];
+            int n = read_log_file(log_path, log, sizeof log);
+            // Lua prefixes errors with "main.lua:<line>: " (kept for diagnostics like other callback errors).
+            CHECK(n > 0 && strstr(log, "stage hook 'setup' error:") != NULL && strstr(log, "setup boom") != NULL &&
+                  strstr(log, "stage hook 'ready' error:") != NULL && strstr(log, "ready boom") != NULL);
+        }
+        stop();
+        remove(log_path);
+    }
+    // rm.stage_hook_remove: drop a pending READY hook from SETUP and the SHUTDOWN hook at init; second remove is false.
+    mod("lua-stage-remove", "",
+        "local hh = assert(rm.on_stage('ready', function() rm.notify('lua-stage-remove', 'ready') end))\n"
+        "local hs = assert(rm.on_stage('setup', function()\n"
+        "  assert(rm.stage_hook_remove(hh))\n"
+        "  assert(not rm.stage_hook_remove(hh))\n"
+        "  rm.notify('lua-stage-remove', 'setup')\n"
+        "end))\n"
+        "local hd = assert(rm.on_stage('shutdown', function() rm.notify('lua-stage-remove', 'shutdown') end))\n"
+        "assert(rm.stage_hook_remove(hd))\n");
+    {
+        const char *ids[] = {"lua-stage-remove"};
+        g_notify_count = 0;
+        start(ids, 1);
+        CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
+        CHECK(rm_host_stage() == RM_STAGE_READY);
+        CHECK(g_notify_count == 1 && !strcmp(g_notice_title, "lua-stage-remove") && !strcmp(g_notice_text, "setup"));
+        CHECK(rm_mod_ready_v1(NULL, "lua-stage-remove") == 1);
+        stop();
+        CHECK(g_notify_count == 1);  // READY hook was removed and SHUTDOWN hook was removed too
+    }
+}
+
+static void test_v18_readiness_content_lua(void) {
+    printf("\n== v18 readiness: content batches, controllers, failed state/reason (Lua) ==\n");
+    RmModStateV1 st;
+    // Batch mod: pending -> SETUP/not ready; accepted drain -> READY/ready.
+    mod("lua-life-content", "",
+        "assert(rm.register_content('{}'))\n"
+        "assert(rm.on_stage('setup', function(st)\n"
+        "  assert(rm.stage() == 'setup' and st == 'setup')\n"
+        "  assert(rm.mod_ready('lua-life-content') == false)\n"
+        "  assert(rm.mod_state('lua-life-content') == 'setup')\n"
+        "  rm.notify('lua-content', st)\n"
+        "end))\n"
+        "assert(rm.on_stage('ready', function(st)\n"
+        "  assert(rm.stage() == 'ready' and st == 'ready')\n"
+        "  assert(rm.mod_ready('lua-life-content') == true)\n"
+        "  assert(rm.mod_state('lua-life-content') == 'ready')\n"
+        "  rm.notify('lua-content', st)\n"
+        "end))\n");
+    {
+        const char *ids[] = {"lua-life-content"};
+        g_notify_count = 0;
+        start(ids, 1);
+        CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
+        CHECK(runtime_mods_content_pending() == 1 && rm_host_stage() == RM_STAGE_SETUP);
+        CHECK(g_notify_count == 1 && !strcmp(g_notice_title, "lua-content") && !strcmp(g_notice_text, "setup"));
+        CHECK(rm_mod_ready_v1(NULL, "lua-life-content") == 0);
+        CHECK(v18_state("lua-life-content", &st) == 0 && st.state == RM_MOD_STATE_SETUP && st.stage == RM_STAGE_SETUP);
+        runtime_mods_content_drain(NULL, v18_accept_batch);
+        CHECK(runtime_mods_content_pending() == 0 && rm_host_stage() == RM_STAGE_READY);
+        CHECK(g_notify_count == 2 && !strcmp(g_notice_text, "ready"));
+        CHECK(rm_mod_ready_v1(NULL, "lua-life-content") == 1);
+        CHECK(v18_state("lua-life-content", &st) == 0 && st.state == RM_MOD_STATE_READY && st.stage == RM_STAGE_READY);
+        stop();
+    }
+    // Controller without content: ready right after init.
+    mod("lua-ctl", "", "assert(rm.register_controller_v1(function(dt) end))\n");
+    {
+        const char *ids[] = {"lua-ctl"};
+        start(ids, 1);
+        CHECK(runtime_mods_loaded_count() == 1 && rm_host_stage() == RM_STAGE_READY);
+        CHECK(rm_mod_ready_v1(NULL, "lua-ctl") == 1);
+        CHECK(v18_state("lua-ctl", &st) == 0 && st.state == RM_MOD_STATE_READY && st.stage == RM_STAGE_READY);
+        stop();
+    }
+    // Controller with pending batch: not ready until drain accepts; rejected batch -> FAILED + reason.
+    mod("lua-ctl-batch", "", "assert(rm.register_controller_v1(function(dt) end))\nassert(rm.register_content('{}'))\n");
+    {
+        const char *ids[] = {"lua-ctl-batch"};
+        start(ids, 1);
+        CHECK(runtime_mods_content_pending() == 1 && rm_host_stage() == RM_STAGE_SETUP);
+        CHECK(rm_mod_ready_v1(NULL, "lua-ctl-batch") == 0);
+        CHECK(v18_state("lua-ctl-batch", &st) == 0 && st.state == RM_MOD_STATE_SETUP && st.stage == RM_STAGE_SETUP);
+        runtime_mods_content_drain(NULL, v18_accept_batch);
+        CHECK(rm_host_stage() == RM_STAGE_READY && rm_mod_ready_v1(NULL, "lua-ctl-batch") == 1);
+        CHECK(v18_state("lua-ctl-batch", &st) == 0 && st.state == RM_MOD_STATE_READY);
+        stop();
+    }
+    {
+        const char *ids[] = {"lua-ctl-batch"};
+        start(ids, 1);
+        runtime_mods_content_drain(NULL, v18_reject_batch);
+        CHECK(runtime_mods_content_pending() == 0 && rm_host_stage() == RM_STAGE_READY);
+        CHECK(rm_mod_ready_v1(NULL, "lua-ctl-batch") == 0 && rm_host_mod_ready("lua-ctl-batch") == 0);
+        CHECK(v18_state("lua-ctl-batch", &st) == 0 && st.state == RM_MOD_STATE_FAILED && st.stage == RM_STAGE_READY);
+        CHECK(strstr(st.reason, "v18 batch rejected") != NULL);
+        stop();
+    }
+    // Failed init: FAILED state with reason; unknown/disabled ids report ABSENT/DISABLED and are never ready.
+    mod("v18-fail-lua", "", "assert(rm.on_stage('ready', function() rm.notify('v18-fail-lua', 'stale') end))\nerror('lua init boom')\n");
+    {
+        const char *ids[] = {"v18-fail-lua", "lua-ctl"};
+        g_notify_count = 0;
+        start(ids, 2);
+        CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 1);
+        CHECK(rm_host_stage() == RM_STAGE_READY);
+        CHECK(g_notify_count == 0);  // failed mod's READY hook was rolled back
+        CHECK(rm_mod_ready_v1(NULL, "v18-fail-lua") == 0);
+        CHECK(v18_state("v18-fail-lua", &st) == 0 && st.state == RM_MOD_STATE_FAILED && st.stage == RM_STAGE_READY);
+        CHECK(strstr(st.reason, "lua init boom") != NULL);
+        CHECK(rm_mod_ready_v1(NULL, "lua-ctl") == 1);
+        CHECK(rm_mod_ready_v1(NULL, "no-such-mod") == 0);
+        CHECK(v18_state("no-such-mod", &st) == 0 && st.state == RM_MOD_STATE_ABSENT && st.stage == RM_STAGE_READY && st.reason[0] == 0);
+        CHECK(v18_state("hit-info", &st) == 0 && st.state == RM_MOD_STATE_DISABLED && st.stage == RM_STAGE_READY && st.reason[0] == 0);
+        CHECK(rm_mod_ready_v1(NULL, "hit-info") == 0);
+        CHECK(rm_mod_ready_v1(NULL, NULL) == 0 && rm_mod_ready_v1(NULL, "") == 0);
+        stop();
+    }
+}
+
+static void test_v18_rollback(void) {
+    printf("\n== v18 rollback: failed init removes stage hooks/events/claims (native + Lua) ==\n");
+    RmModStateV1 st;
+    // Native v18-fail: registers SETUP/READY/SHUTDOWN hooks + host.frame event + content claim, then fails.
+    v18_fixture("v18-fail", "");
+    {
+        const char *ids[] = {"v18"};
+        g_notify_count = 0;
+        start(ids, 1);
+        printf("v18-fail: loaded=%d failed=%d err=%s notify=%d\n", runtime_mods_loaded_count(), runtime_mods_failed_count(),
+               runtime_mods_last_init_error(), g_notify_count);
+        CHECK(runtime_mods_loaded_count() == 0 && runtime_mods_failed_count() == 1);
+        CHECK(strstr(runtime_mods_last_init_error(), "v18 fixture failed after registering host state") != NULL);
+        CHECK(runtime_mods_event_count() == 0);
+        CHECK(g_notify_count == 0);  // setup/ready hooks of the failed mod never fired
+        CHECK(rm_host_stage() == RM_STAGE_READY);
+        CHECK(rm_mod_ready_v1(NULL, "v18") == 0);
+        CHECK(v18_state("v18", &st) == 0 && st.state == RM_MOD_STATE_FAILED && st.stage == RM_STAGE_READY);
+        CHECK(strstr(st.reason, "failed after registering host state") != NULL);
+        runtime_mods_frame(0.016f);
+        CHECK(g_notify_count == 0);  // rolled-back event did not fire
+        runtime_mods_content_drain(NULL, NULL);
+        CHECK(g_notify_count == 0);
+        stop();
+        CHECK(g_notify_count == 0);  // SHUTDOWN hook was rolled back too
+    }
+    // Claim rollback: a Lua mod loaded after the failed native mod can claim the same weapon_piece id.
+    v18_fixture("v18-fail", "");
+    v18_claim_after(0x7f71u);
+    {
+        const char *ids[] = {"v18", "claim-after"};
+        g_notify_count = 0;
+        start(ids, 2);
+        CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 1);
+        CHECK(g_notify_count == 0);
+        runtime_mods_frame(0.016f);
+        CHECK(g_notify_count == 1 && !strcmp(g_notice_title, "claim-after") && !strcmp(g_notice_text, "ok"));
+        stop();
+    }
+    // Lua failed init: stage hooks/event/claim registered before error('...') are dropped.
+    mod("lua-rollback", "",
+        "assert(rm.on_stage('setup', function() rm.notify('lua-rollback', 'stale-setup') end))\n"
+        "assert(rm.on_stage('ready', function() rm.notify('lua-rollback', 'stale-ready') end))\n"
+        "assert(rm.on_stage('shutdown', function() rm.notify('lua-rollback', 'stale-shutdown') end))\n"
+        "assert(rm.event('host.frame', function() rm.notify('lua-rollback', 'stale-event') end))\n"
+        "assert(rm.content_claim('weapon_piece', 0x7f72))\n"
+        "error('rollback after register')\n");
+    {
+        const char *ids[] = {"lua-rollback"};
+        g_notify_count = 0;
+        start(ids, 1);
+        CHECK(runtime_mods_loaded_count() == 0 && runtime_mods_failed_count() == 1);
+        CHECK(strstr(runtime_mods_last_init_error(), "rollback after register") != NULL);
+        CHECK(runtime_mods_event_count() == 0 && g_notify_count == 0);
+        CHECK(v18_state("lua-rollback", &st) == 0 && st.state == RM_MOD_STATE_FAILED &&
+              strstr(st.reason, "rollback after register") != NULL);
+        runtime_mods_frame(0.016f);
+        runtime_mods_content_drain(NULL, NULL);
+        CHECK(g_notify_count == 0);
+        stop();
+        CHECK(g_notify_count == 0);
+    }
+    v18_claim_after(0x7f72u);
+    {
+        const char *ids[] = {"lua-rollback", "claim-after"};
+        g_notify_count = 0;
+        start(ids, 2);
+        CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 1);
+        CHECK(g_notify_count == 0);
+        runtime_mods_frame(0.016f);
+        CHECK(g_notify_count == 1 && !strcmp(g_notice_title, "claim-after") && !strcmp(g_notice_text, "ok"));
+        stop();
+    }
+}
+
+static void test_v18_manifest_capabilities(void) {
+    printf("\n== v18 manifest capability negotiation (requires/optional, @min_version, parse errors) ==\n");
+    // Satisfied required capabilities (hex, decimal, space/comma tokens, @1) load normally; init runs.
+    mod("cap-ok", "requires_capabilities = 0x0001, 0x0002@1\noptional_capabilities = 0x0001 0x0002\n",
+        "rm.notify('cap-ok', 'init')\n");
+    {
+        const char *ids[] = {"cap-ok"};
+        g_notify_count = 0;
+        start(ids, 1);
+        printf("cap-ok: loaded=%d failed=%d err=%s\n", runtime_mods_loaded_count(), runtime_mods_failed_count(),
+               runtime_mods_last_init_error());
+        CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
+        CHECK(g_notify_count == 1 && !strcmp(g_notice_title, "cap-ok") && !strcmp(g_notice_text, "init"));
+        stop();
+    }
+    mod("cap-decimal", "requires_capabilities = 1\n", "rm.notify('cap-decimal', 'init')\n");
+    {
+        const char *ids[] = {"cap-decimal"};
+        g_notify_count = 0;
+        start(ids, 1);
+        CHECK(runtime_mods_loaded_count() == 1 && g_notify_count == 1 && !strcmp(g_notice_text, "init"));
+        stop();
+    }
+    // U28a: 0x0006 content32.catalog is advertised at v1, so @1 is satisfied and @2 is a missing required capability.
+    mod("cap-catalog", "requires_capabilities = 0x0006@1\n", "rm.notify('cap-catalog', 'init')\n");
+    {
+        const char *ids[] = {"cap-catalog"};
+        g_notify_count = 0;
+        start(ids, 1);
+        printf("cap-catalog: loaded=%d failed=%d err=%s\n", runtime_mods_loaded_count(), runtime_mods_failed_count(),
+               runtime_mods_last_init_error());
+        CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
+        CHECK(g_notify_count == 1 && !strcmp(g_notice_title, "cap-catalog") && !strcmp(g_notice_text, "init"));
+        stop();
+    }
+    mod("cap-catalog-bad", "requires_capabilities = 0x0006@2\n", "rm.notify('cap-catalog-bad', 'init')\n");
+    {
+        const char *ids[] = {"cap-catalog-bad"};
+        g_notify_count = 0;
+        start(ids, 1);
+        CHECK(runtime_mods_loaded_count() == 0 && runtime_mods_failed_count() == 1 && g_notify_count == 0);
+        CHECK(strstr(runtime_mods_last_init_error(), "missing required capabilities: 0x0006@2") != NULL);
+        stop();
+    }
+    // Missing required capabilities fail before instantiation (init never runs); error lists missing tokens in order.
+    mod("cap-missing", "requires_capabilities = 0x0005, 0x0003, 0x0001@2\n", "rm.notify('cap-missing', 'init')\n");
+    {
+        const char *ids[] = {"cap-missing"};
+        g_notify_count = 0;
+        start(ids, 1);
+        printf("cap-missing: loaded=%d failed=%d err=%s\n", runtime_mods_loaded_count(), runtime_mods_failed_count(),
+               runtime_mods_last_init_error());
+        CHECK(runtime_mods_loaded_count() == 0 && runtime_mods_failed_count() == 1);
+        CHECK(g_notify_count == 0);  // init was never instantiated/run
+        CHECK(strstr(runtime_mods_last_init_error(), "missing required capabilities: 0x0005, 0x0003, 0x0001@2") != NULL);
+        stop();
+    }
+    // @min_version: lifecycle v1 satisfies @1 but not @2; unsupported ID fails regardless of version.
+    mod("cap-min-ok", "requires_capabilities = 0x0001@1\n", "rm.notify('cap-min-ok', 'init')\n");
+    {
+        const char *ids[] = {"cap-min-ok"};
+        g_notify_count = 0;
+        start(ids, 1);
+        CHECK(runtime_mods_loaded_count() == 1 && g_notify_count == 1 && !strcmp(g_notice_text, "init"));
+        stop();
+    }
+    mod("cap-min-bad", "requires_capabilities = 0x0001@2\n", "rm.notify('cap-min-bad', 'init')\n");
+    {
+        const char *ids[] = {"cap-min-bad"};
+        g_notify_count = 0;
+        start(ids, 1);
+        CHECK(runtime_mods_loaded_count() == 0 && runtime_mods_failed_count() == 1 && g_notify_count == 0);
+        CHECK(strstr(runtime_mods_last_init_error(), "missing required capabilities: 0x0001@2") != NULL);
+        stop();
+    }
+    mod("cap-min-fx", "requires_capabilities = 0x0005@2\n", "rm.notify('cap-min-fx', 'init')\n");
+    {
+        const char *ids[] = {"cap-min-fx"};
+        g_notify_count = 0;
+        start(ids, 1);
+        CHECK(runtime_mods_loaded_count() == 0 && runtime_mods_failed_count() == 1 && g_notify_count == 0);
+        CHECK(strstr(runtime_mods_last_init_error(), "missing required capabilities: 0x0005@2") != NULL);
+        stop();
+    }
+    // Native v18 fixture: a missing required capability fails before rmod_init, so no stage hooks/notifications run.
+    v18_fixture("v18", "requires_capabilities = 0x0005\n");
+    {
+        const char *ids[] = {"v18"};
+        g_notify_count = 0;
+        start(ids, 1);
+        CHECK(runtime_mods_loaded_count() == 0 && runtime_mods_failed_count() == 1 && g_notify_count == 0);
+        CHECK(strstr(runtime_mods_last_init_error(), "missing required capabilities: 0x0005") != NULL);
+        CHECK(rm_host_stage() == RM_STAGE_READY);  // no pending content, and no callbacks from the failed mod
+        stop();
+    }
+    // Optional capabilities missing: log once, continue loading (mod may degrade); satisfied optional logs nothing.
+    {
+        const char *log_path = "obj/runtime-mod-test/v18-optional.log";
+        remove(log_path);
+        int captured = capture_log_begin(log_path);
+        mod("cap-opt", "requires_capabilities = 0x0001\noptional_capabilities = 0x0005, 0x0003@2\n",
+            "rm.notify('cap-opt', 'init')\n");
+        const char *ids[] = {"cap-opt"};
+        g_notify_count = 0;
+        start(ids, 1);
+        capture_log_end();
+        CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
+        CHECK(g_notify_count == 1 && !strcmp(g_notice_title, "cap-opt") && !strcmp(g_notice_text, "init"));
+        if (captured) {
+            static char log[65536];
+            int n = read_log_file(log_path, log, sizeof log);
+            printf("v18 optional log: %d bytes\n", n);
+            CHECK(n > 0 && strstr(log, "[rm] cap-opt: optional capabilities unavailable: 0x0005, 0x0003@2") != NULL);
+        } else {
+            printf("stderr log capture unavailable; skipped optional capability log check\n");
+        }
+        stop();
+        remove(log_path);
+    }
+    {
+        const char *log_path = "obj/runtime-mod-test/v18-optional-ok.log";
+        remove(log_path);
+        int captured = capture_log_begin(log_path);
+        mod("cap-opt-ok", "optional_capabilities = 0x0001, 0x0002@1\n", "rm.notify('cap-opt-ok', 'init')\n");
+        const char *ids[] = {"cap-opt-ok"};
+        g_notify_count = 0;
+        start(ids, 1);
+        capture_log_end();
+        CHECK(runtime_mods_loaded_count() == 1 && g_notify_count == 1 && !strcmp(g_notice_text, "init"));
+        if (captured) {
+            static char log[65536];
+            int n = read_log_file(log_path, log, sizeof log);
+            CHECK(n > 0 && strstr(log, "[rm] cap-opt-ok: optional capabilities unavailable") == NULL);
+        }
+        stop();
+        remove(log_path);
+    }
+    // Invalid capability manifests fail parsing (init never runs) with a readable error.
+    static const struct { const char *id, *cap, *needle; } bad[] = {
+        {"cap-bad-id", "requires_capabilities = 0xZZ\n", "bad capability id '0xZZ'"},
+        {"cap-bad-ver", "requires_capabilities = 0x0001@0\n", "bad capability version in '0x0001@0'"},
+        {"cap-bad-tail", "requires_capabilities = 0x0001x\n", "bad capability token '0x0001x'"},
+        {"cap-dup", "requires_capabilities = 0x0001, 1\n", "duplicate capability id 0x0001"},
+        {"cap-empty", "requires_capabilities =\n", "empty capability list"},
+        {"cap-many", "requires_capabilities = 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17\n",
+         "too many capability entries (max 16)"},
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        mod(bad[i].id, bad[i].cap, "rm.notify('cap-bad', 'init')\n");
+        const char *ids[] = {bad[i].id};
+        g_notify_count = 0;
+        start(ids, 1);
+        printf("[%s] loaded=%d failed=%d err=%s\n", bad[i].id, runtime_mods_loaded_count(), runtime_mods_failed_count(),
+               runtime_mods_last_init_error());
+        CHECK(runtime_mods_loaded_count() == 0 && runtime_mods_failed_count() == 1);
+        CHECK(g_notify_count == 0);
+        CHECK(strstr(runtime_mods_last_init_error(), bad[i].needle) != NULL);
+        stop();
+    }
+}
+
+static void test_compat_report_schema2(void) {
+    printf("\n== compatibility report schema 2: host/modules/hook_order/identity/resources/batches/ABI ==\n");
+    set_env("MHGU_RM_HOOK_STATS", "0");
+    // A) Lua fixtures: live claims/instance/guest block/shutdown stage hook/hook; required+optional
+    //    capabilities; failed manifest-capability load; failed init rollback; numeric content-claim conflict.
+    mod("r2-claims", "",
+        "assert(rm.content_claim('item', 0x7001))\n"
+        "assert(rm.content_claim('custom', 23))\n"
+        "assert(rm.instance_create('custom', 23, 0))\n"
+        "assert(rm.guest_alloc(64))\n"
+        "assert(rm.on_stage('shutdown', function() end))\n"
+        "assert(rm.hook('game.hit', rm.AFTER, 5, function() end))\n");
+    mod("r2-cap", "requires_capabilities = 0x0001@1, 0x0002\noptional_capabilities = 0x0003, 0x0006\n", "");
+    mod("r2-cap-fail", "requires_capabilities = 0x0003, 0x0001@2\noptional_capabilities = 0x0004\n",
+        "rm.notify('r2-cap-fail', 'init')\n");
+    mod("r2-fail", "",
+        "assert(rm.content_claim('custom', 99))\n"
+        "assert(rm.hook('game.hit', rm.BEFORE, 0, function() end))\n"
+        "error('PRIVATE-R2')\n");
+    mod("r2-claim-a", "", "assert(rm.content_claim('item', 0x7010))\n");
+    mod("r2-claim-b", "", "assert(rm.content_claim('item', 0x7010))\n");
+    {
+        const char *ids[] = {"r2-claims", "r2-cap", "r2-cap-fail", "r2-fail", "r2-claim-a", "r2-claim-b"};
+        g_notify_count = 0;
+        start(ids, 6);
+        CHECK(runtime_mods_loaded_count() == 3 && runtime_mods_failed_count() == 3);
+        CHECK(g_notify_count == 0);  // r2-cap-fail never instantiated; failed mods wrote no notify
+        save_report();
+        // host: capabilities mirror capability_query; 0x0006 is never hardcoded (pre-U28a 0/0, after U28a 1/1).
+        char host_expected[1024];
+        expected_host_json(host_expected, sizeof host_expected);
+        CHECK(strstr(report_json, host_expected) != NULL);
+        uint32_t s3 = 0, v3 = 0, f3 = 0, s6 = 0, v6 = 0, f6 = 0;
+        CHECK(rm_host_capability_query(0x0003u, &s3, &v3, &f3) == 0);
+        CHECK(rm_host_capability_query(0x0006u, &s6, &v6, &f6) == 0);
+        int cap3_ok = s3 == 1 && v3 >= 1, cap6_ok = s6 == 1 && v6 >= 1;
+        printf("0x0006 content32.catalog: supported=%u version=%u flags=%u (report follows capability_query; U28a changes both)\n",
+               s6, v6, f6);
+        char miss[128] = "";
+        if (!cap3_ok) strncat(miss, "{\"id\":3,\"min\":1}", sizeof miss - strlen(miss) - 1);
+        if (!cap6_ok) {
+            if (*miss) strncat(miss, ",", sizeof miss - strlen(miss) - 1);
+            strncat(miss, "{\"id\":6,\"min\":1}", sizeof miss - strlen(miss) - 1);
+        }
+        char expect_cap[1024];
+        snprintf(expect_cap, sizeof expect_cap,
+                 "\"id\":\"r2-cap\",\"version\":\"1.0.0\",\"kind\":\"lua\",\"state\":\"loaded\",\"batch\":\"none\",\"order\":2,"
+                 "\"hooks_disabled\":false,\"declared_abi\":null,\"actual_abi\":null,"
+                 "\"capabilities\":{\"required\":[{\"id\":1,\"min\":1},{\"id\":2,\"min\":1}],"
+                 "\"optional\":[{\"id\":3,\"min\":1},{\"id\":6,\"min\":1}],\"missing\":[%s]},"
+                 "\"registration\":{\"batch\":\"none\",\"accepted\":0,\"rejected\":0,\"rc\":0},\"identity\":{\"claims\":0}}",
+                 miss);
+        CHECK(strstr(report_json, expect_cap) != NULL);
+        CHECK(strstr(report_json, "\"id\":\"r2-claims\",\"version\":\"1.0.0\",\"kind\":\"lua\",\"state\":\"loaded\",\"batch\":\"none\",\"order\":1,\"hooks_disabled\":false,\"declared_abi\":null,\"actual_abi\":null,\"capabilities\":{\"required\":[],\"optional\":[],\"missing\":[]},\"registration\":{\"batch\":\"none\",\"accepted\":0,\"rejected\":0,\"rc\":0},\"identity\":{\"claims\":2}}") != NULL);
+        // Failed manifest-capability module: declarations retained; missing = required then optional.
+        CHECK(strstr(report_json, "\"id\":\"r2-cap-fail\",\"version\":\"1.0.0\",\"kind\":\"lua\",\"state\":\"failed\",\"batch\":\"none\",\"declared_abi\":null,\"actual_abi\":null,\"capabilities\":{\"required\":[{\"id\":3,\"min\":1},{\"id\":1,\"min\":2}],\"optional\":[{\"id\":4,\"min\":1}],\"missing\":[{\"id\":3,\"min\":1},{\"id\":1,\"min\":2},{\"id\":4,\"min\":1}]},\"registration\":{\"batch\":\"none\",\"accepted\":0,\"rejected\":0,\"rc\":0},\"reason\":\"missing_capabilities\",\"identity\":{\"claims\":0}}") != NULL);
+        // Failed init mods: rolled-back claim/hook absent, safe reason code only (no free-form text).
+        CHECK(strstr(report_json, "\"id\":\"r2-fail\",\"version\":\"1.0.0\",\"kind\":\"lua\",\"state\":\"failed\",\"batch\":\"none\",\"declared_abi\":null,\"actual_abi\":null,\"capabilities\":{\"required\":[],\"optional\":[],\"missing\":[]},\"registration\":{\"batch\":\"none\",\"accepted\":0,\"rejected\":0,\"rc\":0},\"reason\":\"load_failed\",\"identity\":{\"claims\":0}}") != NULL);
+        CHECK(!strstr(report_json, "\"owner\":\"r2-fail\""));
+        // r2-claim-b only appears as the acting owner of the schema-1 conflict row (not as a live claim/hook).
+        {
+            const char *cb = strstr(report_json, "\"owner\":\"r2-claim-b\"");
+            CHECK(cb && !strstr(cb + 1, "\"owner\":\"r2-claim-b\""));
+        }
+        CHECK(!strstr(report_json, "\"id\":99") && !strstr(report_json, "PRIVATE-R2"));
+        // identity.entries: only live claims, sorted by kind then id, no fabricated keys/mapping.
+        CHECK(strstr(report_json, "\"identity\":{\"mapping_version\":0,\"digest\":\"" EMPTY_MAP_DIGEST "\",\"implemented\":true,\n\"entries\":[\n{\"owner\":\"r2-claims\",\"kind\":\"custom\",\"id\":23,\"key\":null,\"status\":\"unkeyed\"},\n{\"owner\":\"r2-claims\",\"kind\":\"item\",\"id\":28673,\"key\":null,\"status\":\"unkeyed\"},\n{\"owner\":\"r2-claim-a\",\"kind\":\"item\",\"id\":28688,\"key\":null,\"status\":\"unkeyed\"}],\n\"conflicts\":[\n{\"class\":\"numeric\",\"kind\":\"item\",\"id\":28688,\"owners\":[\"r2-claim-a\",\"r2-claim-b\"]}],\n\"unresolved\":[]}") != NULL);
+        // Schema-1 conflicts row for the same content-claim conflict is preserved.
+        CHECK(strstr(report_json, "\"kind\":\"content_claim\",\"earlier\":\"r2-claim-a\",\"owner\":\"r2-claim-b\",\"type\":\"item\",\"id\":28688}") != NULL);
+        // hook_order: only r2-claims' live hook; the rolled-back r2-fail hook is absent.
+        const char *hs = strstr(report_json, "\"hook_order\":[");
+        const char *he = hs ? strstr(hs, "],\n\"identity\"") : NULL;
+        CHECK(hs && he);
+        CHECK(hs && he && contains_range(hs, he, "\"owner\":\"r2-claims\",\"target\":{\"region\":\"main\",\"offset\":\"0x170968\"},\"kind\":\"hook\",\"priority\":5,\"phase\":\"after\",\"size\":4}"));
+        CHECK(hs && he && !contains_range(hs, he, "\"owner\":\"r2-fail\""));
+        // resources: claims=3, instances=1, one active shutdown stage hook, one guest arena span, no pending batch.
+        CHECK(strstr(report_json, "\"resources\":{\"effects_owners\":[],\"guest_blocks\":1,\"ldn_sockets\":[],\"claims\":3,\"instances\":1,\"stage_hooks\":1,\"content_batches\":0}") != NULL);
+        // Deterministic output: exporting the same unchanged state again yields identical bytes.
+        memcpy(report_json2, report_json, strlen(report_json) + 1);
+        save_report();
+        CHECK(!strcmp(report_json, report_json2));
+        stop();
+    }
+
+    // B) Native fixture: declared vs actual ABI, capability list, and pending/registered/rejected/unavailable batches.
+    v18_fixture("v18-content", "native_abi_min = 17\nnative_abi_max = 18\noptional_capabilities = 0x0004\n");
+    {
+        const char *ids[] = {"v18"};
+        g_notify_count = 0;
+        start(ids, 1);
+        CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_content_pending() && rm_host_stage() == RM_STAGE_SETUP);
+        save_report();
+        CHECK(strstr(report_json, "\"id\":\"v18\",\"version\":\"1.0.0\",\"kind\":\"native\",\"state\":\"loaded\",\"batch\":\"pending\",\"order\":1,\"hooks_disabled\":false,\"native_abi\":18,\"declared_abi\":{\"min\":17,\"max\":18},\"actual_abi\":18,\"capabilities\":{\"required\":[],\"optional\":[{\"id\":4,\"min\":1}],\"missing\":[{\"id\":4,\"min\":1}]},\"registration\":{\"batch\":\"pending\",\"accepted\":0,\"rejected\":0,\"rc\":0},\"identity\":{\"claims\":0}}") != NULL);
+        // SETUP + pending batch: setup fired, ready + shutdown stage hooks still active (2), one pending batch.
+        CHECK(strstr(report_json, "\"resources\":{\"effects_owners\":[],\"guest_blocks\":0,\"ldn_sockets\":[],\"claims\":0,\"instances\":0,\"stage_hooks\":2,\"content_batches\":1}") != NULL);
+        runtime_mods_content_drain(NULL, v18_accept_batch);
+        save_report();
+        CHECK(rm_host_stage() == RM_STAGE_READY && !runtime_mods_content_pending());
+        CHECK(strstr(report_json, "\"id\":\"v18\",\"version\":\"1.0.0\",\"kind\":\"native\",\"state\":\"loaded\",\"batch\":\"registered\",\"order\":1,\"hooks_disabled\":false,\"native_abi\":18,\"accepted_batches\":1,\"batch_rc\":0,\"notes_incomplete\":false,\"content\":[],\"declared_abi\":{\"min\":17,\"max\":18},\"actual_abi\":18,\"capabilities\":{\"required\":[],\"optional\":[{\"id\":4,\"min\":1}],\"missing\":[{\"id\":4,\"min\":1}]},\"registration\":{\"batch\":\"registered\",\"accepted\":1,\"rejected\":0,\"rc\":0},\"identity\":{\"claims\":0}}") != NULL);
+        CHECK(strstr(report_json, "\"resources\":{\"effects_owners\":[],\"guest_blocks\":0,\"ldn_sockets\":[],\"claims\":0,\"instances\":0,\"stage_hooks\":1,\"content_batches\":0}") != NULL);
+        stop();
+    }
+    v18_fixture("v18-content", "native_abi_min = 18\n");
+    {
+        const char *ids[] = {"v18"};
+        start(ids, 1);
+        CHECK(runtime_mods_content_pending());
+        runtime_mods_content_drain(NULL, v18_reject_batch);
+        save_report();
+        CHECK(strstr(report_json, "\"id\":\"v18\",\"version\":\"1.0.0\",\"kind\":\"native\",\"state\":\"loaded\",\"batch\":\"rejected\",\"order\":1,\"hooks_disabled\":false,\"native_abi\":18,\"accepted_batches\":0,\"batch_rc\":1,\"notes_incomplete\":false,\"content\":[],\"declared_abi\":{\"min\":18,\"max\":18},\"actual_abi\":18,\"capabilities\":{\"required\":[],\"optional\":[],\"missing\":[]},\"registration\":{\"batch\":\"rejected\",\"accepted\":0,\"rejected\":1,\"rc\":1},\"reason\":\"content_rejected\",\"identity\":{\"claims\":0}}") != NULL);
+        stop();
+    }
+    v18_fixture("v18-content", "");
+    {
+        const char *ids[] = {"v18"};
+        start(ids, 1);
+        runtime_mods_content_drain(NULL, NULL);
+        save_report();
+        CHECK(strstr(report_json, "\"id\":\"v18\",\"version\":\"1.0.0\",\"kind\":\"native\",\"state\":\"loaded\",\"batch\":\"unavailable\",\"order\":1,\"hooks_disabled\":false,\"native_abi\":18,\"accepted_batches\":0,\"batch_rc\":4294967295,\"notes_incomplete\":false,\"content\":[],\"declared_abi\":null,\"actual_abi\":18,\"capabilities\":{\"required\":[],\"optional\":[],\"missing\":[]},\"registration\":{\"batch\":\"unavailable\",\"accepted\":0,\"rejected\":0,\"rc\":4294967295},\"reason\":\"content_unavailable\",\"identity\":{\"claims\":0}}") != NULL);
+        stop();
+    }
+    v18_fixture("v18", "native_abi_min = 17\nnative_abi_max = 18\nrequires_capabilities = 0x0001\noptional_capabilities = 0x0004\n");
+    {
+        const char *ids[] = {"v18"};
+        start(ids, 1);
+        save_report();
+        CHECK(strstr(report_json, "\"id\":\"v18\",\"version\":\"1.0.0\",\"kind\":\"native\",\"state\":\"loaded\",\"batch\":\"none\",\"order\":1,\"hooks_disabled\":false,\"native_abi\":18,\"declared_abi\":{\"min\":17,\"max\":18},\"actual_abi\":18,\"capabilities\":{\"required\":[{\"id\":1,\"min\":1}],\"optional\":[{\"id\":4,\"min\":1}],\"missing\":[{\"id\":4,\"min\":1}]},\"registration\":{\"batch\":\"none\",\"accepted\":0,\"rejected\":0,\"rc\":0},\"identity\":{\"claims\":0}}") != NULL);
+        stop();
+    }
+    // Failed native init after registering host state: claim/hooks rolled back; declared ABI kept, actual_abi null.
+    v18_fixture("v18-fail", "native_abi_min = 18\nnative_abi_max = 18\n");
+    {
+        const char *ids[] = {"v18"};
+        start(ids, 1);
+        save_report();
+        CHECK(strstr(report_json, "\"id\":\"v18\",\"version\":\"1.0.0\",\"kind\":\"native\",\"state\":\"failed\",\"batch\":\"none\",\"declared_abi\":{\"min\":18,\"max\":18},\"actual_abi\":null,\"capabilities\":{\"required\":[],\"optional\":[],\"missing\":[]},\"registration\":{\"batch\":\"none\",\"accepted\":0,\"rejected\":0,\"rc\":0},\"reason\":\"load_failed\",\"identity\":{\"claims\":0}}") != NULL);
+        CHECK(strstr(report_json, "\"identity\":{\"mapping_version\":0,\"digest\":\"" EMPTY_MAP_DIGEST "\",\"implemented\":true,\n\"entries\":[],\n\"conflicts\":[],\n\"unresolved\":[]}") != NULL);
+        CHECK(strstr(report_json, "\"resources\":{\"effects_owners\":[],\"guest_blocks\":0,\"ldn_sockets\":[],\"claims\":0,\"instances\":0,\"stage_hooks\":0,\"content_batches\":0}") != NULL);
+        stop();
+    }
+}
+
+
+// ---- B4-min handshake report wiring (slice 1): bound host -> compatibility.json.handshake ---------------------
+
+typedef struct HsReportFake {
+    uint64_t now_ms;
+    bool net_up;
+    uint32_t own_ip;
+    uint32_t mapping_version;
+    uint8_t mapping_digest[16];
+    bool mapping_available;
+    uint8_t lag_comp;
+    int sent;
+} HsReportFake;
+
+static bool hr_net_up(void *ctx) { return ((HsReportFake *)ctx)->net_up; }
+static uint32_t hr_own_ip(void *ctx) { return ((HsReportFake *)ctx)->own_ip; }
+static uint64_t hr_now_ms(void *ctx) { return ((HsReportFake *)ctx)->now_ms; }
+static bool hr_send(void *ctx, const uint8_t *frame, size_t len) {
+    (void)frame;
+    (void)len;
+    ((HsReportFake *)ctx)->sent++;
+    return true;
+}
+static void hr_identity(void *ctx, uint32_t *out_version, uint8_t out_digest[16], bool *out_available) {
+    HsReportFake *f = (HsReportFake *)ctx;
+    *out_version = f->mapping_version;
+    memcpy(out_digest, f->mapping_digest, 16);
+    *out_available = f->mapping_available;
+}
+static uint8_t hr_lag_comp(void *ctx) { return ((HsReportFake *)ctx)->lag_comp; }
+static const RmHsHostOps HR_OPS = {hr_net_up, hr_own_ip, hr_now_ms, hr_send, NULL, hr_identity, hr_lag_comp};
+
+static void test_compat_report_handshake(void) {
+    printf("\n== compatibility report: handshake object via host report binding (B4-min slice 1) ==\n");
+    const char *ids[] = {"report-good"};
+    HsReportFake f;
+    RmHsHost h;
+    RmHsHostConfig cfg;
+    RmHsHello peer;
+    uint8_t frame[RMHS_MAX_FRAME];
+    char obj[1024], want[1200];
+    uint32_t iv = 99;
+    uint8_t idg[16];
+    bool iav = true;
+    static const uint8_t empty_digest[16] = {0x4f, 0x53, 0xcd, 0xa1, 0x8c, 0x2b, 0xaa, 0x0c,
+                                            0x03, 0x54, 0xbb, 0x5f, 0x9a, 0x3e, 0xcb, 0xe5};
+    int fn;
+
+    /* Identity snapshot helper: unavailable before init, available empty mapping after init, unavailable after stop. */
+    rm_hs_host_report_bind(NULL, NULL, NULL, NULL);
+    runtime_mods_identity_snapshot(&iv, idg, &iav);
+    CHECK(!iav && iv == 0);
+    for (int i = 0; i < 16; i++) CHECK(idg[i] == 0);
+
+    set_env("MHGU_RM_HOOK_STATS", "0");
+    start(ids, 1);
+    runtime_mods_identity_snapshot(&iv, idg, &iav);
+    CHECK(iav && iv == 0);
+    for (int i = 0; i < 16; i++) CHECK(idg[i] == empty_digest[i]);
+
+    /* Unbound (headless/unit default): report keeps handshake:null. */
+    save_report();
+    CHECK(strstr(report_json, "\"formats\":{\"content\":1,\"wid\":2},\n\"handshake\":null\n}") != NULL);
+    CHECK(json_valid(report_json));
+
+    /* Initialised + enabled host with one fresh peer: exact deterministic object in the report. */
+    memset(&f, 0, sizeof f);
+    f.now_ms = 1000;
+    f.net_up = true;
+    f.own_ip = 0x0A0000F1u;
+    f.mapping_version = 7;
+    for (int i = 0; i < 16; i++) f.mapping_digest[i] = (uint8_t)i;
+    f.mapping_available = true;
+    f.lag_comp = RMHS_LAG_ON;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.env_value = "1";
+    cfg.instance = 0x1111111111111111ULL;
+    cfg.abi_actual = RM_HS_HOST_ABI_ACTUAL;
+    cfg.abi_min = RM_HS_HOST_ABI_MIN;
+    cfg.abi_max = RM_HS_HOST_ABI_MAX;
+    cfg.content_fmt = RM_HS_HOST_CONTENT_FMT;
+    cfg.wid_ver = RM_HS_HOST_WID_VER;
+    cfg.save_ver = RM_HS_HOST_SAVE_VER;
+    cfg.icon_bits = RM_HS_HOST_ICON_BITS;
+    CHECK(rm_hs_host_init(&h, &HR_OPS, &f, &cfg) == 0);
+    rm_hs_host_tick(&h);
+    CHECK(f.sent == 1);
+    memset(&peer, 0, sizeof peer);
+    peer.instance = 0x2222222222222222ULL;
+    peer.ip = 0x0A0000F2u;
+    peer.mapping_version = 7;
+    for (int i = 0; i < 16; i++) peer.mapping_digest[i] = (uint8_t)(0x10 + i);
+    peer.abi_actual = 18;
+    peer.abi_min = 13;
+    peer.abi_max = 18;
+    peer.content_fmt = 1;
+    peer.wid_ver = 2;
+    peer.save_ver = 3;
+    peer.icon_bits = 8;
+    peer.supports_v2 = false;
+    peer.lag_comp = RMHS_LAG_ON;
+    fn = rm_hs_encode_hello(frame, sizeof frame, &peer);
+    CHECK(fn > 0);
+    rm_hs_host_receive(&h, peer.ip, frame, (size_t)fn);
+    f.now_ms = 1500; /* peer age 500 at export time */
+    rm_hs_host_report_bind(&h, NULL, NULL, NULL);
+    save_report();
+    CHECK(json_valid(report_json));
+    snprintf(obj, sizeof obj,
+             "{\"enabled\":true,\"protocol\":1,\"instance\":\"0x1111111111111111\",\"peers\":["
+             "{\"ip\":\"10.0.0.242\",\"instance\":\"0x2222222222222222\",\"mapping_version\":7,"
+             "\"mapping_digest\":\"101112131415161718191a1b1c1d1e1f\",\"abi_actual\":18,\"abi_min\":13,"
+             "\"abi_max\":18,\"formats\":{\"content\":1,\"wid\":2,\"save\":3,\"icon\":8},"
+             "\"lag_comp\":\"on\",\"age_ms\":500}],"
+             "\"stats\":{\"hello_tx\":1,\"hello_rx\":1,\"drops\":0,\"malformed\":0}}");
+    snprintf(want, sizeof want, ",\n\"formats\":{\"content\":1,\"wid\":2},\n\"handshake\":%s\n}", obj);
+    CHECK(strstr(report_json, want) != NULL);
+    CHECK(strstr(report_json, "\"schema\":2") != NULL);
+    CHECK(strstr(report_json, "\"handshake\":null") == NULL);
+    /* Repeat export with unchanged state is byte-identical. */
+    memcpy(report_json2, report_json, strlen(report_json) + 1);
+    save_report();
+    CHECK(!strcmp(report_json, report_json2));
+
+    /* Unbinding restores handshake:null (headless/unit report path unchanged). */
+    rm_hs_host_report_bind(NULL, NULL, NULL, NULL);
+    save_report();
+    CHECK(strstr(report_json, "\"formats\":{\"content\":1,\"wid\":2},\n\"handshake\":null\n}") != NULL);
+    CHECK(json_valid(report_json));
+    rm_hs_host_shutdown(&h);
+
+    /* Disabled switch (MHGU_RM_HANDSHAKE=0 model): enabled:false + empty peers, still a handshake object. */
+    memset(&f, 0, sizeof f);
+    f.net_up = true;
+    f.own_ip = 0x0A0000F1u;
+    f.mapping_available = true;
+    cfg.env_value = "0";
+    cfg.instance = 0x000000000000002aULL;
+    CHECK(rm_hs_host_init(&h, &HR_OPS, &f, &cfg) == 0);
+    rm_hs_host_tick(&h);
+    CHECK(f.sent == 0);
+    rm_hs_host_report_bind(&h, NULL, NULL, NULL);
+    save_report();
+    CHECK(json_valid(report_json));
+    snprintf(obj, sizeof obj,
+             "{\"enabled\":false,\"protocol\":1,\"instance\":\"0x000000000000002a\",\"peers\":[],"
+             "\"stats\":{\"hello_tx\":0,\"hello_rx\":0,\"drops\":0,\"malformed\":0}}");
+    snprintf(want, sizeof want, ",\n\"formats\":{\"content\":1,\"wid\":2},\n\"handshake\":%s\n}", obj);
+    CHECK(strstr(report_json, want) != NULL);
+    rm_hs_host_report_bind(NULL, NULL, NULL, NULL);
+    rm_hs_host_shutdown(&h);
+    stop();
+    runtime_mods_identity_snapshot(&iv, idg, &iav);
+    CHECK(!iav && iv == 0);
+    for (int i = 0; i < 16; i++) CHECK(idg[i] == 0);
+}
 
 static void test_native_scene_rim(RmSceneFrame *f) {
     RmSceneVertexV1 v[3] = {0};
@@ -2867,6 +5184,119 @@ static void screen_triangle(float x, float y, float x2, float y2, float x3, floa
     CHECK(x == 10 && y == 11 && x2 == 12 && y2 == 13 && x3 == 14 && y3 == 15 && color == 0xabcdef01);
     screen_ops++;
 }
+// The active quest globals share a mapped heap with other tests. Keep
+// the fixture away from the P4 stack/guest-call canary above 0x12010000.
+enum {
+    QP_QUEST = 0x12000000, QP_GAME = 0x12001700, QP_SELECT = 0x12001800,
+    QP_NET = 0x12002800, QP_LINK = 0x12002c00, QP_CTX = 0x12003000, QP_PLAYERS = 0x12007400
+};
+static unsigned qp_pending, qp_reseat;
+static bool qp_actor_pending(unsigned seat) {
+    if (seat == 0 && qp_reseat && !--qp_reseat) ST32(QP_CTX + 12236, 999);
+    return !!(qp_pending & (1u << seat));
+}
+static const RmNetLdnOps party_ops = {.net_up = test_ldn_connected, .actor_pending = qp_actor_pending};
+static void quest_fixture(unsigned local) {
+    ST32(0x1a8ad90, QP_QUEST); ST32(0x1a8ca48, QP_GAME); ST32(0x1a8ae38, QP_SELECT);
+    ST32(0x1a85b58, QP_PLAYERS); ST32(0x23267d4, QP_NET);
+    ST32(QP_NET + 520, QP_LINK); ST32(QP_LINK + 8, QP_CTX);
+    ST32(QP_QUEST + 224, 12345);
+    ST8(QP_QUEST + 80, 2); ST8(QP_QUEST + 50, 0); ST8(QP_QUEST + 82, 0);
+    ST8(QP_QUEST + 85, 0); ST8(QP_QUEST + 5470, 0);
+    ST8(QP_GAME + 72, 2); ST8(QP_GAME + 73, 3); ST8(QP_GAME + 76, 255);
+    ST32(QP_GAME + 48, local); ST32(QP_SELECT + 3452, local); ST32(QP_CTX + 16844, local);
+    for (unsigned i = 0; i < 4; i++) {
+        uint32_t a = 0x12008000 + 0x2000 * i, eq = a + 0x1800;
+        ST8(QP_CTX + 12336 + 296 * i, 1); ST32(QP_CTX + 12236 + 296 * i, 100 + i);
+        ST32(QP_PLAYERS + 28 + 4 * i, a);
+        ST8(a + 4, 1); ST32(a + 240, 1);
+        ST32(a + 0x13cc, i == local); ST8(a + 0x1054, i != local && i == 0 ? 4 : 3);
+        ST16(a + 0x13d6, i == 3 ? 0 : 100);
+        ST32(a + 0x13c4, eq); ST8(eq + 1236, i + 10);
+    }
+    qp_pending = qp_reseat = 0;
+}
+static void quest_fixture_end(void) {
+    ST32(0x1a8ad90, 0); ST32(0x1a8ca48, 0); ST32(0x1a8ae38, 0);
+    ST32(0x1a85b58, 0); ST32(0x23267d4, 0);
+    rm_net_ldn_bind(NULL);
+    ldn_connected = false;
+}
+
+static void test_quest_party(void) {
+    printf("\n== quest party: four seats, partial readiness, transitions, Lua ==\n");
+    static RmMod mod = {.id = "quest-party"};
+    RmQuestPartyV1 s = {.size = sizeof s, .quest_id = 77};
+    CHECK(rm_host_quest_party(&mod, &s) == -1 && s.quest_id == 77);
+    Cpu cpu = {0};
+    g_cur_cpu = &cpu;
+    CHECK(rm_host_quest_party(NULL, &s) == -1 && rm_host_quest_party(&mod, NULL) == -1);
+    s.size--;
+    CHECK(rm_host_quest_party(&mod, &s) == -1 && s.quest_id == 77);
+    s.size++;
+    rm_net_ldn_bind(&party_ops);
+    ldn_connected = false;
+    quest_fixture(2);
+    CHECK(rm_host_quest_party(&mod, &s) == 1 && s.quest_id == 77);
+    ldn_connected = true;
+    for (unsigned i = 0; i < 4; i++) {
+        quest_fixture(i);
+        CHECK(rm_host_quest_party(&mod, &s) == 0 && s.local_seat == i);
+        CHECK(s.quest_id == 12345 && s.connected_mask == 15 && s.ready_mask == 15);
+        CHECK(s.members[i].member_id == 100 + i && s.members[i].weapon == 10 + i &&
+              s.members[i].actor == LD32(QP_PLAYERS + 28 + 4 * i) && s.members[i].area == 3);
+        CHECK(!s.members[3].alive && s.members[0].alive);
+    }
+    quest_fixture(2);
+    ST8(QP_QUEST + 50, 1);
+    CHECK(!rm_host_quest_party(&mod, &s) && s.connected_mask == 15 && s.ready_mask == 15);
+    ST8(QP_QUEST + 50, 0);
+    qp_pending = 2;
+    ST8(QP_CTX + 12336 + 3 * 296, 0);
+    CHECK(!rm_host_quest_party(&mod, &s) && s.connected_mask == 7 && s.ready_mask == 5);
+    CHECK(s.members[1].member_id == 101 && !s.members[1].actor && !s.members[1].weapon &&
+          !s.members[3].member_id && !s.members[3].actor && s.members[0].area == 4);
+    qp_pending = 0;
+    ST32(QP_PLAYERS + 32, 0xfffffffc);
+    CHECK(!rm_host_quest_party(&mod, &s) && s.ready_mask == 5 && !s.members[1].actor);
+    s.quest_id = 77;
+    RmQuestPartyV1 old = s;
+#define REJECT_PARTY(change) do { quest_fixture(2); change; \
+    CHECK(rm_host_quest_party(&mod, &s) == 1 && !memcmp(&s, &old, sizeof s)); } while (0)
+    REJECT_PARTY(ST32(0x23267d4, 0xfffffffcu));
+    REJECT_PARTY(ST32(QP_LINK + 8, 0x1201fffcu));
+    REJECT_PARTY(ST32(QP_SELECT + 3452, 1));
+    REJECT_PARTY(ST32(QP_CTX + 16844, 3));
+    REJECT_PARTY(ST32(QP_CTX + 12236, 101));
+    REJECT_PARTY(ST32(QP_CTX + 12236, 0));
+    REJECT_PARTY(ST8(QP_CTX + 12336 + 2 * 296, 0));
+    REJECT_PARTY(ST8(QP_QUEST + 80, 1));
+    REJECT_PARTY(ST8(QP_QUEST + 82, 1));
+    REJECT_PARTY(ST8(QP_QUEST + 85, 1));
+    REJECT_PARTY(ST8(QP_QUEST + 5470, 1));
+    REJECT_PARTY(ST8(QP_GAME + 73, 4));
+    REJECT_PARTY(ST8(QP_GAME + 76, 2));
+    REJECT_PARTY(ST32(QP_PLAYERS + 32, LD32(QP_PLAYERS + 28)));
+    REJECT_PARTY(ST32(LD32(QP_PLAYERS + 28) + 0x13cc, 1));
+    REJECT_PARTY(ST32(LD32(QP_PLAYERS + 36) + 0x13c4, 0));
+    REJECT_PARTY(qp_pending = 4);
+    REJECT_PARTY(qp_reseat = 2);
+#undef REJECT_PARTY
+    quest_fixture(2);
+    const char *ids[] = {"quest-party"};
+    g_notify_count = 0;
+    start(ids, 1);
+    runtime_mods_frame(0.016f);
+    CHECK(g_notify_count == 1 && !strcmp(g_notice_text, "ok"));
+    ldn_connected = false;
+    runtime_mods_frame(0.016f);
+    CHECK(g_notify_count == 2 && !strcmp(g_notice_text, "offline"));
+    CHECK(!runtime_mods_error_count(ids[0]));
+    stop();
+    quest_fixture_end();
+    g_cur_cpu = NULL;
+}
+
 static void test_wasm_p4(void) {
     printf("\n== P4.3 WASM parity: keybinds, TCP/UDP loopback, HUD panel, input snapshot ==\n");
     const char *ids[] = {"wasm-p4"};
@@ -2917,7 +5347,12 @@ static void test_wasm_p4(void) {
     g_in_sticks[0] = -32767; g_in_sticks[1] = 0; g_in_sticks[2] = 32767; g_in_sticks[3] = 0;
     g_in_touch = 1; g_in_touch_x = 320.0f; g_in_touch_y = 240.0f;
     Cpu wcpu; memset(&wcpu, 0, sizeof wcpu); wcpu.r[13] = 0x10000000u; g_cur_cpu = &wcpu;
+    ldn_connected = true;
+    ldn_compensation = 0;
+    rm_net_ldn_bind(&status_ops);
+    quest_fixture(2);
     runtime_mods_frame(0.016f);
+    quest_fixture_end();
     g_cur_cpu = NULL;
     printf("wasm-p4 notify=%d '%s/%s' mouse_free=%d errors=%d\n", g_notify_count, g_notice_title, g_notice_text, g_in_mouse_free,
            runtime_mods_error_count("wasm-p4"));
@@ -3234,15 +5669,31 @@ static int fake_ldn_recvfrom(int fd, void *buf, uint32_t max, uint32_t *from_ip,
     return n;
 }
 static void fake_ldn_close(int fd) { (void)fd; fake_ldn_closed++; }
-static uint32_t fake_ldn_own_ip(void) { return 0xA9FE0101u; }
+static uint32_t fake_ldn_own_ip(void) {
+    if (ldn_leave_on_read) ldn_connected = false;
+    return 0xA9FE0101u;
+}
 static uint32_t fake_ldn_broadcast_ip(void) { return 0xFFFFFFFFu; }
+
+static bool fake_ldn_traffic(int fd, RmLdnTraffic *out) {
+    if (fd == 103) return false;  // unavailable for the second owner
+    *out = (RmLdnTraffic){0};
+    if (fd == 102) {
+        *out = (RmLdnTraffic){.tx = UINT64_C(5000000000), .rx = 11, .tx_bytes = 123, .rx_bytes = 456,
+                              .queued = 3, .peak = 14, .full = 8, .truncated = 2};
+    }
+    return true;
+}
 
 static void test_net_ldn_api(void) {
     printf("\n== net_ldn_*: virtual-network UDP API (fake ops headless, Lua path) ==\n");
     fake_ldn_qn = fake_ldn_on = fake_ldn_closed = fake_ldn_sends = fake_ldn_fds = 0;
     memset(fake_ldn_dst_ip, 0, sizeof fake_ldn_dst_ip);
     memset(fake_ldn_dst_port, 0, sizeof fake_ldn_dst_port);
-    const RmNetLdnOps ops = {fake_ldn_open, fake_ldn_sendto, fake_ldn_recvfrom, fake_ldn_close, fake_ldn_own_ip, fake_ldn_broadcast_ip};
+    ldn_connected = true;
+    ldn_compensation = 1;
+    const RmNetLdnOps ops = {fake_ldn_open, fake_ldn_sendto, fake_ldn_recvfrom, fake_ldn_close, fake_ldn_own_ip,
+                             fake_ldn_broadcast_ip, test_ldn_connected, test_ldn_compensation};
     rm_net_ldn_bind(&ops);
     int port = 0;
     CHECK(rm_host_net_ldn_open(NULL, 47350, &port) == 0);  // no owner
@@ -3260,7 +5711,96 @@ static void test_net_ldn_api(void) {
     CHECK(fake_ldn_on == 1 && fake_ldn_sends == 2 && fake_ldn_closed == 1);
     CHECK(fake_ldn_dst_ip[0] == 0xFFFFFFFFu && fake_ldn_dst_port[0] == 47350);
     CHECK(fake_ldn_dst_ip[1] == 0x7F000001u && fake_ldn_dst_port[1] == 1234);
+    ldn_leave_on_read = true;
+    runtime_mods_frame(0.016f);
+    CHECK(!ldn_connected && !strcmp(g_notice_text, "false/true/"));
+    ldn_leave_on_read = false;
+    ldn_compensation = 0;
+    ldn_connected = true;
+    runtime_mods_frame(0.016f);
+    CHECK(!strcmp(g_notice_text, "true/false/169.254.1.1"));
+    rm_net_ldn_bind(NULL);
+    runtime_mods_frame(0.016f);
+    CHECK(!strcmp(g_notice_text, "unbound"));
+    CHECK(fake_ldn_on == 1 && fake_ldn_sends == 2 && fake_ldn_closed == 1);
+    // The status check above left the ops table unbound; rebind it for the live socket advisory below.
+    rm_net_ldn_bind(&ops);
     CHECK(runtime_mods_error_count("net-ldn-test") == 0);
+
+    // A live advisory, including same-owner duplicates and the port returned by open(0).
+    static RmMod a = {.id = "test-a"}, b = {.id = "test-b"};
+    int h1 = rm_host_net_ldn_open(&a, 0, &port);
+    CHECK(h1 == 1 && port == 50002);
+    CHECK(rm_host_net_ldn_open(&b, 47350, NULL) == 2);
+    CHECK(row_find(diagnostic_rows(0), "rm.manage.no_conflicts"));
+    CHECK(!row_find(diagnostic_rows(0), "rm.manage.section.ldn"));  // old/partial backend
+    int pending = fake_ldn_qn;
+    CHECK(pending == 1);
+    RmNetLdnOps with_stats = ops;
+    with_stats.traffic = fake_ldn_traffic;
+    rm_net_ldn_bind(&with_stats);
+    Rows *traffic = diagnostic_rows(0);
+    const RmUiRow *tx = row_find(traffic, "rm.manage.traffic.50002.1");
+    CHECK(row_find(traffic, "rm.manage.no_conflicts") && row_find(traffic, "rm.manage.section.ldn"));
+    CHECK(tx && strstr(tx->title, "test-a #1") && strstr(tx->title, "TX 5000000000 RX 11"));
+    CHECK(tx && strstr(tx->help, "Queued 3") && strstr(tx->help, "Peak queued 14") &&
+          strstr(tx->help, "Queue full drops 8") && strstr(tx->help, "Truncated reads 2") &&
+          strstr(tx->help, "TX 123 B RX 456 B"));
+    CHECK(!row_find(traffic, "rm.manage.traffic.47350.2"));
+    tx = row_find(diagnostic_rows(2), "rm.manage.traffic.50002.1");
+    CHECK(tx && strstr(tx->help, "队列峰值 14") && strstr(tx->help, "截断读取 2"));
+    CHECK(rm_host_net_ldn_open(&b, port, NULL) == 3);
+    Rows *rows = diagnostic_rows(0);
+    const RmUiRow *one = row_find(rows, "rm.manage.ldn.50002.1");
+    const RmUiRow *three = row_find(rows, "rm.manage.ldn.50002.3");
+    tx = row_find(rows, "rm.manage.traffic.50002.3");
+    CHECK(tx && strstr(tx->title, "test-b #3") && strstr(tx->title, "TX 0 RX 0"));
+    CHECK(one && strstr(one->title, "test-a") && strstr(one->help, "Unicast"));
+    CHECK(three && strstr(three->title, "test-b") && strstr(three->title, "50002"));
+    CHECK(!row_find(rows, "rm.manage.no_conflicts") && !row_find(rows, "rm.manage.ldn.47350.2"));
+    one = row_find(diagnostic_rows(2), "rm.manage.ldn.50002.1");
+    CHECK(one && strstr(one->title, "共享 LDN 端口") && strstr(one->help, "单播"));
+    CHECK(rm_host_net_ldn_close(&b, 3) == 0);
+    CHECK(!row_find(diagnostic_rows(0), "rm.manage.traffic.50002.3"));
+    CHECK(row_find(diagnostic_rows(0), "rm.manage.no_conflicts"));
+    CHECK(rm_host_net_ldn_open(&a, port, NULL) == 3);
+    three = row_find(diagnostic_rows(0), "rm.manage.ldn.50002.3");
+    CHECK(three && strstr(three->title, "test-a"));
+    tx = row_find(diagnostic_rows(0), "rm.manage.traffic.50002.3");
+    CHECK(tx && strstr(tx->title, "test-a #3") && strstr(tx->title, "TX 0 RX 0"));
+    CHECK(rm_host_net_ldn_open(&b, port, NULL) == 4);
+    CHECK(row_find(diagnostic_rows(0), "rm.manage.ldn.50002.4"));
+    rm_net_ldn_drop_owner(&a);
+    rows = diagnostic_rows(0);
+    CHECK(row_find(rows, "rm.manage.no_conflicts") && !row_find(rows, "rm.manage.ldn.50002.4"));
+    rm_net_ldn_drop_owner(&b);
+    CHECK(fake_ldn_closed == 6);
+    CHECK(!row_find(diagnostic_rows(0), "rm.manage.section.ldn"));
+    CHECK(fake_ldn_qn == pending && fake_ldn_sends == 2);  // diagnostics never consumed or submitted a packet
+    stop();
+    rm_net_ldn_bind(NULL);
+}
+
+static void test_wasm_net_ldn(void) {
+    printf("\n== WASM virtual UDP: bound port, sender and unicast reply ==\n");
+    const RmNetLdnOps ops = {fake_ldn_open, fake_ldn_sendto, fake_ldn_recvfrom, fake_ldn_close, fake_ldn_own_ip, fake_ldn_broadcast_ip};
+    fake_ldn_on = fake_ldn_closed = fake_ldn_sends = 0;
+    fake_ldn_q[0].len = 0; // a zero-byte datagram still has a sender
+    fake_ldn_qn = 1;
+    rm_net_ldn_bind(&ops);
+    mod("wasm-ldn", "kind = wasm\nwasm = mod.wasm\n", "");
+    const char *ids[] = {"wasm-ldn"};
+    g_notify_count = 0;
+    start(ids, 1);
+    printf("wasm-ldn: loaded=%d failed=%d opened=%d sends=%d closed=%d err=%s\n",
+           runtime_mods_loaded_count(), runtime_mods_failed_count(), fake_ldn_on, fake_ldn_sends,
+           fake_ldn_closed, runtime_mods_last_init_error());
+    CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
+    CHECK(g_notify_count == 1 && !strcmp(g_notice_title, "wasm-ldn") && !strcmp(g_notice_text, "ok"));
+    CHECK(runtime_mods_error_count("wasm-ldn") == 0);
+    CHECK(fake_ldn_on == 2 && fake_ldn_sends == 2 && fake_ldn_closed == 2 && !fake_ldn_qn);
+    CHECK(fake_ldn_dst_ip[0] == 0xFFFFFFFFu && fake_ldn_dst_port[0] == 50001);
+    CHECK(fake_ldn_dst_ip[1] == 0xA9FE0102u && fake_ldn_dst_port[1] == 47350);
     stop();
     rm_net_ldn_bind(NULL);
 }
@@ -3302,6 +5842,165 @@ static void test_call_point_api(void) {
           !strcmp(g_notice_text, "43981/nil/7/nil/nil/nil"));
     CHECK(g_original_calls == 1);
     CHECK(runtime_mods_error_count("call-point-test") == 0);
+    stop();
+}
+
+static void test_guest_call_raw(void) {
+    printf("\n== raw full-frame guest call: r/stack/VFP, 64-bit pair, struct, >8 args, original bypass ==\n");
+    // Direct host raw call: caller stack region (12 stack words, 64-bit pair, guest struct, VFP), large stack via
+    // guest-arena scratch (> 4096 words), and validation errors that leave the output untouched.
+    // Start the host first so the guest-arena vector belongs to a live host (runtime_mods_scan resets an unstarted
+    // host, which would strand an arena vector allocated before init).
+    start(NULL, 0);
+    Cpu c;
+    memset(&c, 0, sizeof c);
+    c.r[13] = 0x12018000u;
+    g_cur_cpu = &c;
+    for (int i = 0; i < 12; i++) ST32(0x12010000u + 4u * (uint32_t)i, 0xAA000000u + (uint32_t)i);
+    ST32(0x10000F00u, 0x100u);
+    ST32(0x10000F04u, 0x200u);
+    uint32_t st[12] = {0x10, 0x20, 0x30, 0x40, 0x1005, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C};
+    uint32_t vin[64] = {0};
+    vin[0] = 0x3FC00000u;
+    vin[1] = 0x40200000u;
+    vin[2] = 0x40400000u;
+    vin[4] = 0;
+    vin[5] = 0x40208000u;
+    vin[32] = 0x12345678u;
+    RmGuestCallRawV1 in;
+    RmGuestResultRawV1 out;
+    memset(&in, 0, sizeof in);
+    in.size = (uint32_t)sizeof in;
+    in.version = RM_GUEST_RAW_VERSION;
+    in.addr = 0x4FAFC4u;
+    in.r[0] = 1;
+    in.r[1] = 2;
+    in.r[2] = 0x10000F00u;
+    in.r[3] = 4;
+    in.stack = st;
+    in.stack_words = 12;
+    memcpy(in.v, vin, sizeof vin);
+    int runs0 = g_fixture_runs;
+    memset(&out, 0, sizeof out);
+    out.size = (uint32_t)sizeof out;
+    out.version = RM_GUEST_RAW_VERSION;
+    CHECK(rm_host_guest_call_raw(NULL, &in, &out) == 0);
+    CHECK(g_fixture_runs == runs0 + 1);
+    CHECK(out.r[0] == 0x11u && out.r[1] == 0x22u && out.r[2] == 0x30Cu && out.r[3] == 0x7Bu);
+    CHECK(out.r12 == 0x12121005u && out.fpscr == 0x03000006u);
+    CHECK(out.v[0] == 0x40E00000u && out.v[3] == 0x40B00000u && out.v[4] == 0 && out.v[5] == 0x40308000u);
+    CHECK(out.v[32] == 0xEDCBA987u && out.v[63] == 0xC0DE0007u);
+    CHECK(LD32(0x10000F08u) == 0x11u && LD32(0x10000F0Cu) == 0x22u);
+    for (int i = 0; i < 12; i++)
+        CHECK(LD32(0x12010000u + 4u * (uint32_t)i) == 0xAA000000u + (uint32_t)i);  // caller stack restored
+    uint32_t *big = calloc(5000, sizeof *big);
+    CHECK(big != NULL);
+    if (big) {
+        memcpy(big, st, sizeof st);
+        in.stack = big;
+        in.stack_words = 5000;  // > RM_GUEST_RAW_STACK_INLINE_WORDS: arena scratch with 32 KiB headroom
+        memset(&out, 0, sizeof out);
+        out.size = (uint32_t)sizeof out;
+        out.version = RM_GUEST_RAW_VERSION;
+        runs0 = g_fixture_runs;
+        CHECK(rm_host_guest_call_raw(NULL, &in, &out) == 0);
+        CHECK(g_fixture_runs == runs0 + 1);
+        CHECK(out.r[0] == 0x11u && out.r[1] == 0x22u && out.r[2] == 0x30Cu && out.r[3] == 0x7Bu);
+        CHECK(out.r12 == 0x12121005u && out.fpscr == 0x03000006u);
+        CHECK(out.v[0] == 0x40E00000u && out.v[32] == 0xEDCBA987u && out.v[63] == 0xC0DE0007u);
+        for (int i = 0; i < 12; i++)
+            CHECK(LD32(0x12010000u + 4u * (uint32_t)i) == 0xAA000000u + (uint32_t)i);  // arena path leaves stack alone
+        free(big);
+    }
+    in.stack = st;
+    in.stack_words = 12;
+    out.r[0] = 0xDEADBEEFu;
+    RmGuestCallRawV1 bad = in;
+    bad.version = 2;
+    CHECK(rm_host_guest_call_raw(NULL, &bad, &out) < 0 && out.r[0] == 0xDEADBEEFu);
+    CHECK(strstr(rm_host_last_error(), "input version") != NULL);
+    bad = in;
+    bad.size--;
+    CHECK(rm_host_guest_call_raw(NULL, &bad, &out) < 0 && strstr(rm_host_last_error(), "input size") != NULL);
+    bad = in;
+    bad.flags = 2;
+    CHECK(rm_host_guest_call_raw(NULL, &bad, &out) < 0 && strstr(rm_host_last_error(), "unsupported flags") != NULL);
+    bad = in;
+    bad.reserved = 1;
+    CHECK(rm_host_guest_call_raw(NULL, &bad, &out) < 0 && strstr(rm_host_last_error(), "reserved") != NULL);
+    bad = in;
+    bad.addr = 0xDEADBEEFu;
+    CHECK(rm_host_guest_call_raw(NULL, &bad, &out) < 0 && strstr(rm_host_last_error(), "recompiled function entry") != NULL);
+    bad = in;
+    bad.stack_words = RM_GUEST_RAW_MAX_STACK_WORDS + 1;
+    CHECK(rm_host_guest_call_raw(NULL, &bad, &out) < 0 && strstr(rm_host_last_error(), "exceeds the bound") != NULL);
+    bad = in;
+    bad.stack = NULL;
+    CHECK(rm_host_guest_call_raw(NULL, &bad, &out) < 0 && strstr(rm_host_last_error(), "stack pointer is NULL") != NULL);
+    RmGuestResultRawV1 badout = out;
+    badout.version = 2;
+    CHECK(rm_host_guest_call_raw(NULL, &in, &badout) < 0 && strstr(rm_host_last_error(), "output version") != NULL);
+    badout = out;
+    badout.size--;
+    CHECK(rm_host_guest_call_raw(NULL, &in, &badout) < 0 && strstr(rm_host_last_error(), "output size") != NULL);
+    CHECK(rm_host_guest_call_raw(NULL, NULL, &out) < 0 && strstr(rm_host_last_error(), "input and output frames required") != NULL);
+    g_cur_cpu = NULL;
+    CHECK(rm_host_guest_call_raw(NULL, &in, &out) < 0 && strstr(rm_host_last_error(), "game thread") != NULL);
+    CHECK(out.r[0] == 0xDEADBEEFu);
+    // Lua fixture: hooks see the raw call (BEFORE changes r0), call_point_raw defaults to original (bypass), explicit
+    // overrides, guest struct + 64-bit pair + VFP round-trip, and error paths.
+    g_notify_count = 0;
+    g_notice_title[0] = g_notice_text[0] = 0;
+    const char *ids[] = {"guest-raw-test"};
+    start(ids, 1);
+    CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
+    Cpu c2;
+    memset(&c2, 0, sizeof c2);
+    c2.r[13] = 0x12018000u;
+    g_cur_cpu = &c2;
+    g_original_calls = 0;
+    g_fixture_runs = 0;
+    runtime_mods_frame(0.016f);
+    g_cur_cpu = NULL;
+    printf("guest-raw: notify=%d title='%s' text='%s' originals=%d runs=%d errors=%d\n", g_notify_count, g_notice_title,
+           g_notice_text, g_original_calls, g_fixture_runs, runtime_mods_error_count("guest-raw-test"));
+    const char *exp = "bad=0/111/11/12121005/3000006/40e00000/40b00000/40308000/edcba987/c0de0007/17/34/2";
+    CHECK(g_notify_count == 1 && !strcmp(g_notice_title, "guest-raw"));
+    CHECK(!strcmp(g_notice_text, exp));
+    CHECK(g_original_calls == 4);
+    CHECK(g_fixture_runs == 4);
+    CHECK(runtime_mods_error_count("guest-raw-test") == 0);
+    stop();
+}
+
+static void test_hook_frame_ext(void) {
+    printf("\n== hook call frame: extended stack args, VFP words, r1-r3 results, repeated next ==\n");
+    const char *ids[] = {"frame-test"};
+    g_notify_count = 0;
+    g_notice_title[0] = g_notice_text[0] = 0;
+    ST32(0x10000010u, 0xABCD1234u);
+    ST32(0x10000014u, 0);
+    start(ids, 1);
+    CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
+    Cpu c;
+    memset(&c, 0, sizeof c);
+    c.r[13] = 0x12018000u;
+    g_cur_cpu = &c;
+    g_original_calls = 0;
+    g_fixture_runs = 0;
+    runtime_mods_frame(0.016f);
+    g_cur_cpu = NULL;
+    uint32_t hr = hit_call(5, 3, 2);
+    printf("frame-hook: notify=%d '%s' hit=%u originals=%d runs=%d errors=%d\n", g_notify_count, g_notice_text, hr,
+           g_original_calls, g_fixture_runs, runtime_mods_error_count("frame-test"));
+    CHECK(g_notify_count == 1 && !strcmp(g_notice_title, "frame-hook"));
+    CHECK(!strncmp(g_notice_text, "bad=0/", 6));
+    CHECK(strstr(g_notice_text, "/1011/122/130c/1007c/12122005/3000006/40900000/40d00000/0/40308000/edcba987/deadbeef") != NULL);
+    CHECK(hr == 23);
+    CHECK(g_original_calls == 2);
+    CHECK(g_fixture_runs == 1);
+    CHECK(LD32(0x10000010u) == 0xABCD1234u && LD32(0x10000014u) == 0x55u);
+    CHECK(runtime_mods_error_count("frame-test") == 0);
     stop();
 }
 
@@ -3588,6 +6287,31 @@ static void test_mhgu_content_ids(void) {
     stop();
 }
 
+static void test_mhgu_range_limits(void) {
+    printf("\n== mhgu auto ranges: weapon 0x7f00..0xfffe, metadata 0x7000..0xffff; explicit 0xffff, boundary rejections, release ==\n");
+    setup_fake_player();
+    g_notify_count = 0; g_notice_title[0] = 0; g_notice_text[0] = 0;
+    const char *ids[] = {"registry-range"};
+    start(ids, 1);
+    printf("range: loaded=%d failed=%d err=%s notice=%s\n", runtime_mods_loaded_count(), runtime_mods_failed_count(),
+           runtime_mods_last_init_error(), g_notice_text);
+    CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
+    CHECK(g_notify_count == 1 && !strcmp(g_notice_title, "regrange"));
+    CHECK(strstr(g_notice_text, "ranges=7f00-fffe/7000-ffff") != NULL);
+    CHECK(strstr(g_notice_text, "fill=256/4096") != NULL);
+    CHECK(strstr(g_notice_text, "explicit=true/true") != NULL);
+    CHECK(strstr(g_notice_text, "item=0x8000") != NULL);
+    CHECK(strstr(g_notice_text, "w=0x8000") != NULL);
+    CHECK(strstr(g_notice_text, "hi=true icon256=false style9=false") != NULL);
+    stop();
+    /* claims released: existing auto tests start again at 0x7f00 / 0x7000 */
+    g_notify_count = 0; g_notice_text[0] = 0;
+    const char *a[] = {"registry-auto-a"};
+    start(a, 1);
+    CHECK(runtime_mods_loaded_count() == 1 && LD32(0x12010020u) == 0x7f00u);
+    stop();
+}
+
 static void test_mhgu_audio_pack(void) {
     printf("\n== mhgu audio/voice pack manifest: slot/target duplicates rejected, valid pack registered ==\n");
     setup_fake_player();
@@ -3598,6 +6322,117 @@ static void test_mhgu_audio_pack(void) {
     CHECK(runtime_mods_loaded_count() == 0 && runtime_mods_failed_count() == 1);
     CHECK(strstr(runtime_mods_last_init_error(), "audio target") != NULL);
     CHECK(strstr(runtime_mods_last_init_error(), "duplicated") != NULL);
+    stop();
+}
+
+static void test_u28a_catalog_content32(void) {
+    printf("\n== U28a catalog-only 32-bit content IDs: 8 kinds claim/meta/list/alloc/instances, guest-bound rejects, conflict/release, mhgu limit ==\n");
+    setup_fake_player();
+    g_notify_count = 0; g_notice_title[0] = 0; g_notice_text[0] = 0;
+    ST32(0x12010080u, 0);
+    mod("registry-u28a", "", LUA_U28A_CATALOG);
+    put_file("registry-u28a/lib/content.lua", "sdk/runtime-mod/lib/content.lua");
+    put_file("registry-u28a/lib/registry.lua", "sdk/runtime-mod/lib/registry.lua");
+    put_file("registry-u28a/lib/mhgu.lua", "sdk/runtime-mod/lib/mhgu.lua");
+    const char *ids[] = {"registry-u28a"};
+    start(ids, 1);
+    printf("u28a: loaded=%d failed=%d err=%s notices=%d/%s/%s errors=%d mark=%u\n", runtime_mods_loaded_count(),
+           runtime_mods_failed_count(), runtime_mods_last_init_error(), g_notify_count, g_notice_title, g_notice_text,
+           runtime_mods_error_count("registry-u28a"), LD32(0x12010080u));
+    CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
+    CHECK(g_notify_count == 1 && !strcmp(g_notice_title, "u28a-complete") && !strcmp(g_notice_text, "ok"));
+    CHECK(runtime_mods_error_count("registry-u28a") == 0 && LD32(0x12010080u) == 1u);
+    // Host-side cross-check (no 0xffff cap): full u32 IDs survive meta get/count/at; a 16-bit-truncated lookup misses.
+    const char *owner = NULL, *json = NULL;
+    uint32_t atid = 0;
+    json = rm_host_content_meta_get("item", 0x10000u, &owner);
+    CHECK(json && strstr(json, "\"content_id\":65536") && owner && !strcmp(owner, "registry-u28a"));
+    json = rm_host_content_meta_get("item", 0xfffffffeu, &owner);
+    CHECK(json && strstr(json, "\"id\":\"u28a:item\"") && strstr(json, "\"n\":4294967294"));
+    json = rm_host_content_meta_get("equipment", 0x12345678u, &owner);
+    CHECK(json && strstr(json, "\"content_id\":305419896") && strstr(json, "\"id\":\"u28a:mhgu_equip\""));
+    json = rm_host_content_meta_get("recipe", 0xabcd1234u, &owner);
+    CHECK(json && strstr(json, "\"content_id\":2882343476") && strstr(json, "\"id\":\"u28a:mhgu_recipe\""));
+    json = rm_host_content_meta_get("custom", 0xffffffffu, &owner);
+    CHECK(json && strstr(json, "u28a:custom:max"));
+    CHECK(rm_host_content_meta_get("item", 0xfffeu, &owner) == NULL);
+    CHECK(rm_host_content_meta_get("item", 0x1234u, &owner) == NULL);
+    CHECK(rm_host_content_meta_count("item") == 3 && rm_host_content_meta_count("equipment") == 2 &&
+          rm_host_content_meta_count("trait") == 4 && rm_host_content_meta_count("custom") == 4);
+    CHECK(rm_host_content_meta_at("custom", 3, &atid, &owner, &json) == 1 && atid == 0xffffffffu && json &&
+          strstr(json, "u28a:custom:max"));
+    CHECK(rm_host_content_meta_at("trait", 3, &atid, &owner, &json) == 1 && atid == 0x10000002u);
+    // Guest-bound kinds still reject >0xffff / >255 at the host helper; 0xffff stays a valid explicit ID.
+    CHECK(rm_host_content_meta_get("weapon_piece", 0x10000u, &owner) == NULL);
+    CHECK(rm_host_content_meta_get("style_id", 0x10000u, &owner) == NULL);
+    CHECK(rm_host_content_meta_get("model_id", 0x10000u, &owner) == NULL);
+    CHECK(rm_host_content_meta_get("weapon_type", 0x10000u, &owner) == NULL);
+    CHECK(rm_host_content_meta_get("icon_slot", 256u, &owner) == NULL);
+    json = rm_host_content_meta_get("weapon_piece", 0xffffu, &owner);
+    CHECK(json && strstr(json, "u28a:wp:ffff") && owner && !strcmp(owner, "registry-u28a"));
+    stop();
+    // Conflict/used checks with >0xffff IDs: A owns item 0x12345678; B conflicts on item (full ID in error) but the
+    // same numeric ID in equipment is a separate namespace; after A unloads, B claims item 0x12345678.
+    ST32(0x12010090u, 0);
+    mod("u28a-claim-a", "", LUA_U28A_CLAIM_A);
+    mod("u28a-claim-b", "", LUA_U28A_CLAIM_B);
+    const char *ab[] = {"u28a-claim-a", "u28a-claim-b"};
+    g_notify_count = 0; g_notice_title[0] = 0; g_notice_text[0] = 0;
+    start(ab, 2);
+    printf("u28a claim a+b: loaded=%d failed=%d err=%s notices=%d/%s/%s conflicts=%d claimB=%u errors=%d/%d\n",
+           runtime_mods_loaded_count(), runtime_mods_failed_count(), runtime_mods_last_init_error(), g_notify_count,
+           g_notice_title, g_notice_text, runtime_mods_conflicts_count(RM_CONFLICT_CONTENT_CLAIM), LD32(0x12010090u),
+           runtime_mods_error_count("u28a-claim-a"), runtime_mods_error_count("u28a-claim-b"));
+    CHECK(runtime_mods_loaded_count() == 2 && runtime_mods_failed_count() == 0);
+    CHECK(g_notify_count == 1 && !strcmp(g_notice_title, "u28a-claim-b") && !strcmp(g_notice_text, "ok"));
+    CHECK(runtime_mods_conflicts_count(RM_CONFLICT_CONTENT_CLAIM) >= 1);
+    CHECK(LD32(0x12010090u) == 2u);
+    json = rm_host_content_meta_get("item", 0x12345678u, &owner);
+    CHECK(json && !strcmp(json, "{\"id\":\"u28a:a\"}") && owner && !strcmp(owner, "u28a-claim-a"));
+    json = rm_host_content_meta_get("equipment", 0x12345678u, &owner);
+    CHECK(json && strstr(json, "u28a:b:equip") && owner && !strcmp(owner, "u28a-claim-b"));
+    stop();
+    ST32(0x12010090u, 0);
+    g_notify_count = 0; g_notice_title[0] = 0; g_notice_text[0] = 0;
+    const char *b[] = {"u28a-claim-b"};
+    start(b, 1);
+    printf("u28a claim b alone: loaded=%d failed=%d err=%s notices=%d/%s/%s conflicts=%d claimB=%u errors=%d\n",
+           runtime_mods_loaded_count(), runtime_mods_failed_count(), runtime_mods_last_init_error(), g_notify_count,
+           g_notice_title, g_notice_text, runtime_mods_conflicts_count(RM_CONFLICT_CONTENT_CLAIM), LD32(0x12010090u),
+           runtime_mods_error_count("u28a-claim-b"));
+    CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
+    CHECK(g_notify_count == 1 && !strcmp(g_notice_title, "u28a-claim-b") && !strcmp(g_notice_text, "ok"));
+    CHECK(runtime_mods_conflicts_count(RM_CONFLICT_CONTENT_CLAIM) == 0);
+    CHECK(LD32(0x12010090u) == 1u);
+    json = rm_host_content_meta_get("item", 0x12345678u, &owner);
+    CHECK(json && !strcmp(json, "{\"id\":\"u28a:b\"}") && owner && !strcmp(owner, "u28a-claim-b"));
+    stop();
+    // mhgu.lua metadata content_id bound: 0x100000000 rejected, 0xffffffff accepted (and survives meta retrieval).
+    mod("u28a-bad", "", LUA_U28A_BAD);
+    put_file("u28a-bad/lib/content.lua", "sdk/runtime-mod/lib/content.lua");
+    put_file("u28a-bad/lib/registry.lua", "sdk/runtime-mod/lib/registry.lua");
+    put_file("u28a-bad/lib/mhgu.lua", "sdk/runtime-mod/lib/mhgu.lua");
+    const char *bad[] = {"u28a-bad"};
+    start(bad, 1);
+    printf("u28a bad: loaded=%d failed=%d err=%s\n", runtime_mods_loaded_count(), runtime_mods_failed_count(),
+           runtime_mods_last_init_error());
+    CHECK(runtime_mods_loaded_count() == 0 && runtime_mods_failed_count() == 1);
+    CHECK(strstr(runtime_mods_last_init_error(), "content_id must be 0x100..0xffffffff") != NULL);
+    stop();
+    mod("u28a-mhgu-max", "", LUA_U28A_MHGU_MAX);
+    put_file("u28a-mhgu-max/lib/content.lua", "sdk/runtime-mod/lib/content.lua");
+    put_file("u28a-mhgu-max/lib/registry.lua", "sdk/runtime-mod/lib/registry.lua");
+    put_file("u28a-mhgu-max/lib/mhgu.lua", "sdk/runtime-mod/lib/mhgu.lua");
+    const char *maxids[] = {"u28a-mhgu-max"};
+    start(maxids, 1);
+    printf("u28a mhgu max: loaded=%d failed=%d err=%s errors=%d\n", runtime_mods_loaded_count(),
+           runtime_mods_failed_count(), runtime_mods_last_init_error(), runtime_mods_error_count("u28a-mhgu-max"));
+    CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
+    CHECK(runtime_mods_error_count("u28a-mhgu-max") == 0);
+    json = rm_host_content_meta_get("item", 0xffffffffu, &owner);
+    CHECK(json && strstr(json, "\"content_id\":4294967295") && strstr(json, "\"id\":\"u28a:max\"") && owner &&
+          !strcmp(owner, "u28a-mhgu-max"));
+    CHECK(rm_host_content_meta_get("item", 0x10000u, &owner) == NULL);
     stop();
 }
 
@@ -3679,6 +6514,14 @@ static void test_instance_registry(void) {
     printf("instances restart: loaded=%d ids=%u/%u text=%s\n", runtime_mods_loaded_count(), LD32(0x12010050u), LD32(0x12010054u), g_notice_text);
     CHECK(runtime_mods_loaded_count() == 1 && !strcmp(g_notice_text, "ok"));
     CHECK(LD32(0x12010050u) == 1u && LD32(0x12010054u) == 2u);  // IDs reset with the host instance table after shutdown
+    stop();
+    g_notify_count = 0; g_notice_title[0] = 0; g_notice_text[0] = 0;
+    mod("registry-instance-many", "", LUA_REG_INSTANCE_MANY);
+    const char *many[] = {"registry-instance-many"};
+    start(many, 1);
+    printf("instances many: loaded=%d failed=%d notice=%s\n", runtime_mods_loaded_count(), runtime_mods_failed_count(), g_notice_text);
+    CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
+    CHECK(g_notify_count == 1 && !strcmp(g_notice_title, "instmany") && !strcmp(g_notice_text, "ok"));
     stop();
 }
 
@@ -3859,6 +6702,15 @@ static int batches;
 static const char *bridge_backend;
 static uint32_t check_content_batch(Cpu *cpu, const char *json, uint32_t len) {
     (void)cpu;
+    char key[96];
+    CHECK(!rm_host_town_key("../port", 7, key, false));
+    CHECK(!rm_host_town_key("missing", 7, key, false));
+    CHECK(!rm_host_town_key("port", 4, key, true));
+    if (strcmp(bridge_backend, "lua")) {
+        CHECK(rm_host_town_key("port", 4, key, false) > 0 && !strcmp(key, "forge-content-c/port"));
+    } else {
+        CHECK(!rm_host_town_key("port", 4, key, false));
+    }
     CHECK(len == strlen(json) && len <= RM_CONTENT_BATCH_MAX);
     int demo = strstr(json, "Workshop Edge") != NULL;
     if (demo) {
@@ -4334,6 +7186,47 @@ static int wasm_tests_enabled(void) {
     const char *skip = getenv("RM_TEST_SKIP_WASM");
     return rm_wasm_available() && (!skip || *skip != '1');
 }
+static void test_wasm_v18(void) {
+    printf("\n== v18 WASM query imports (rm_capability_version/flags, rm_stage, rm_mod_ready, rm_mod_state) ==\n");
+    const char *ids[] = {"wasm-v18"};
+    mod(ids[0], "kind=wasm\nwasm=mod.wasm\n", "");
+    g_notify_count = 0;
+    start(ids, 1);
+    printf("wasm-v18: loaded=%d failed=%d err=%s\n", runtime_mods_loaded_count(), runtime_mods_failed_count(),
+           runtime_mods_last_init_error());
+    CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
+    CHECK(rm_host_stage() == RM_STAGE_READY && rm_mod_ready_v1(NULL, "wasm-v18") == 1);
+    CHECK(g_notify_count == 0);
+    runtime_mods_frame(0.016f);
+    printf("wasm-v18: notify=%d '%s/%s'\n", g_notify_count, g_notice_title, g_notice_text);
+    CHECK(g_notify_count == 1 && !strcmp(g_notice_title, "wasm-v18") && !strcmp(g_notice_text, "ok"));
+    stop();
+}
+static void test_wasm_raw(void) {
+    printf("\n== WASM raw full-frame call + hook call frame (rm_guest_call_raw / rm_call_point_raw) ==\n");
+    if (!wasm_tests_enabled()) return;
+    const char *ids[] = {"wasm-raw"};
+    g_notify_count = 0;
+    g_notice_title[0] = g_notice_text[0] = 0;
+    start(ids, 1);
+    printf("wasm-raw: loaded=%d failed=%d err=%s\n", runtime_mods_loaded_count(), runtime_mods_failed_count(),
+           runtime_mods_last_init_error());
+    CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
+    Cpu c;
+    memset(&c, 0, sizeof c);
+    c.r[13] = 0x12018000u;
+    g_cur_cpu = &c;
+    g_original_calls = 0;
+    g_fixture_runs = 0;
+    runtime_mods_frame(0.016f);
+    g_cur_cpu = NULL;
+    printf("wasm-raw: notify=%d '%s/%s' originals=%d runs=%d errors=%d\n", g_notify_count, g_notice_title,
+           g_notice_text, g_original_calls, g_fixture_runs, runtime_mods_error_count("wasm-raw"));
+    CHECK(g_notify_count == 1 && !strcmp(g_notice_title, "wasm-raw") && !strcmp(g_notice_text, "ok"));
+    CHECK(g_fixture_runs == 3);  // hooked raw + original call_point_raw + NULL r/v raw call
+    CHECK(runtime_mods_error_count("wasm-raw") == 0);
+    stop();
+}
 static unsigned controller_index, controller_reject;
 static uint32_t controller_send(Cpu *cpu, const char *json, uint32_t len) {
     uint32_t owner = rm_monster_batch_owner(), bytes;
@@ -4349,7 +7242,11 @@ static uint32_t controller_send(Cpu *cpu, const char *json, uint32_t len) {
         if (len == 2 && *json == '[') CHECK(owner == 0x80000002u);
         else CHECK((owner & 0xc0000000) == 0xc0000000);
         if (len > 2 && *json == 'x') CHECK(len == RM_CONTENT_BATCH_MAX - strlen(style_json) - 12);
+        if (len > 2 && *json == 'y') CHECK(len == RM_CONTENT_BATCH_MAX);
     }
+    rm_host_content_note(1, 61000 + controller_index, NULL, 0);
+    if (controller_index == 2)
+        rm_host_content_note(7, 61002, "player\\mot\\x", 12);
     return controller_index == controller_reject;
 }
 static int controller_op(void *user, RmMonsterOpV1 *op, const char *json, uint32_t len) {
@@ -4386,7 +7283,7 @@ static void test_controllers(void) {
         "assert(rm.hud_image(3,0,0,20,40,0.25,0,0.75,1,0x01020304)) end, function(e)\n"
         "assert(e.size==64 and rm.HOOK_HUNTER_HIT==25 and rm.HOOK_AI_SET==39 and rm.HOOK_AILMENT_METER==41)\n"
         "if e.event==rm.HOOK_BATCH_RESULT then assert(not rm.monster_op_v1{op=rm.MOP_RESOURCE,slot=77})\n"
-        "if e.args[1]==3 then receipts=receipts+1; assert(e.species==0 and e.args[4]==8)\n"
+        "if e.args[1]==3 then receipts=receipts+1; assert(e.species==0 and e.args[4]==10)\n"
         "assert(e.args[2]==receipts+(receipts>2 and 1 or 0)) end; return 0 end\n"
         "if e.event==rm.HOOK_DRIVE then local p=rm.monster_op_v1{op=rm.MOP_PROGRAM,slot=2,args={4294967295},values={-1.25},json='{}'}\n"
         "assert(p.result[1]==0x87654321 and p.data[2]==0.125 and not rm.monster_op_v1{op=rm.MOP_ACTION,json='x'})\n"
@@ -4395,15 +7292,17 @@ static void test_controllers(void) {
         "assert(rm.HOOK_HIT_ACCEPTED==63 and rm.MOP_CARRY==63 and rm.monster_op_v1{op=rm.MOP_MATERIAL,slot=3,json='glow'}.result[1]==77)\n"
         "for i=3,64 do assert(rm.monster_op_v1(q)) end; assert(not rm.monster_op_v1(q)) end\n"
         "if e.event>=rm.HOOK_HUNTER_HIT then return e.event,e.args[1],e.args[4],2 end\n"
-        "if e.event==rm.HOOK_REQUEST and e.args[3]==42 then assert(receipts==7); return t,d,e.species,2 end end))\n"
+        "if e.event==rm.HOOK_REQUEST and e.args[3]==42 then assert(receipts==9); return t,d,e.species,2 end end))\n"
         "assert(not rm.register_controller_v1(function() end))\n"
         "local j=rm.asset_read('style.json'); assert(rm.register_content('{}'))\n"
         "assert(rm.register_monsters_v2('[]',function() return 5 end))\n"
         "assert(not rm.register_monsters_v2('[]',function() end))\n"
         "assert(rm.register_style_module_v1(j,rm.asset_read('test.rms')))\n"
         "for i=1,4 do assert(rm.register_content('{}')) end\n"
-        "assert(not rm.register_content(string.rep('x',1048576-#j-11)))\n"
-        "assert(rm.register_content(string.rep('x',1048576-#j-12)) and not rm.register_content('{}'))\n");
+        "assert(rm.register_content(string.rep('x',1048576-#j-12)))\n"
+        "assert(rm.register_content(string.rep('y',1048576)))\n"
+        "assert(rm.register_content('{}'))\n"
+        "assert(not rm.register_content(string.rep('z',1048577)))\n");
     put_bytes("rm-lua/test.rms", (const unsigned char *)style_code, sizeof style_code);
     put("rm-lua/style.json", style_json);
     RmMonsterHookV1 msg = {.size = sizeof msg, .event = RM_HOOK_REQUEST, .species = 223, .args = {0,0,42}};
@@ -4416,8 +7315,18 @@ static void test_controllers(void) {
         CHECK(runtime_mods_loaded_count() == n && !runtime_mods_ui_panel_count());
         runtime_mods_frame(.25f);
         CHECK(!rm_monster_hook(1, &msg));
+        if (!pass) {
+            save_report();
+            CHECK(strstr(report_json, "\"batch\":\"pending\"") && !strstr(report_json, "\"content\":["));
+        }
         runtime_mods_content_drain(NULL, controller_send);
-        CHECK(controller_index == (unsigned)n + (pass ? controller_reject - 2 : 7));
+        save_report();
+        CHECK((strstr(report_json, "\"path\":\"player/mot/x\"") != NULL) == (pass != 1));
+        if (pass == 2) {
+            CHECK(strstr(report_json, "\"accepted_batches\":2,\"batch_rc\":1"));
+            CHECK(strstr(report_json, "\"id\":61003") && !strstr(report_json, "\"id\":61004"));
+        }
+        CHECK(controller_index == (unsigned)n + (pass ? controller_reject - 2 : 9));
         CHECK(runtime_mods_ui_panel_count() == panels && runtime_mods_monster_ready(ids[1]) == (pass != 1));
         CHECK(!rm_monster_hook(0, &msg) && !rm_monster_hook(42, &msg));
         runtime_mods_frame(.25f);
@@ -4479,8 +7388,7 @@ static void test_style_modules(void) {
     put("forge-content-c/style.json", style_json);
     const char *lua = "local s = rm.asset_read('style.json')\n"
                       "assert(not rm.register_style_module_v1(s, 'RMS1'))\n"
-                      "assert(rm.register_style_module_v1(s, rm.asset_read('test.rms')))\n"
-                      "assert(not rm.register_content(s))\n";
+                      "assert(rm.register_style_module_v1(s, rm.asset_read('test.rms')))\n";
     test_style_module("", lua, 1);
     test_style_module("", "assert(rm.register_style_module_v1(rm.asset_read('style.json'), rm.asset_read('test.rms')))\nerror('rollback')", 0);
 #ifdef _WIN32
@@ -4521,6 +7429,30 @@ static void test_content_batch(void) {
     if (wasm_tests_enabled())
         test_content_c("wasm", "kind = wasm\nwasm = bridge.wasm\n");
 #endif
+}
+
+static int many_content_batches;
+static uint32_t count_content_batches(Cpu *cpu, const char *json, uint32_t len) {
+    (void)cpu;
+    (void)json;
+    CHECK(len == 200000 && many_content_batches < 9);
+    many_content_batches++;
+    return 0;
+}
+
+static void test_content_batches_dynamic(void) {
+    puts("== startup batches: no mod total or 8-batch cap; per-batch guest scratch remains ==");
+    const char *ids[] = {"content-many"};
+    mod(ids[0], "", "local s=string.rep('a',200000)\n"
+                    "for i=1,9 do assert(rm.register_content(s)) end\n"
+                    "assert(not rm.register_content(string.rep('b',1048577)))\n");
+    many_content_batches = 0;
+    start(ids, 1);
+    CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
+    CHECK(runtime_mods_content_pending());
+    runtime_mods_content_drain(NULL, count_content_batches);
+    CHECK(many_content_batches == 9 && !runtime_mods_content_pending());
+    stop();
 }
 
 static void test_mhgu_arts_list(void) {
@@ -5298,7 +8230,11 @@ static void test_native_p4(void) {
     g_in_mouse_free = 0;
     g_notify_count = 0;
     g_notice_text[0] = 0;
+    ldn_connected = false;
+    ldn_compensation = 1;
+    rm_net_ldn_bind(&status_ops);
     start(ids, 1);
+    rm_net_ldn_bind(NULL);
     const RmInterfaceHeader *table = rm_native_query_interface(&query);
     CHECK(table && table->abi == 1 && table->size == sizeof(RmInterfaceHeader));
     RmInterfaceQuery invalid = query;
@@ -5350,13 +8286,20 @@ static void test_native_p4(void) {
     g_in_touch = 1; g_in_touch_x = 320.0f; g_in_touch_y = 240.0f;
     Cpu cpu; memset(&cpu, 0, sizeof cpu); cpu.r[13] = 0x12018000u; g_cur_cpu = &cpu;
     ST32(0x12010000u, 0xcafeu);
+    rm_net_ldn_bind(&party_ops);
+    quest_fixture(2);
+    ldn_connected = true;
     runtime_mods_frame(0.016f);
+    quest_fixture_end();
     CHECK(cpu.r[13] == 0x12018000u && cpu.r[0] == 0 && cpu.v.d[0] == 0 && LD32(0x12010000u) == 0xcafeu);
     g_cur_cpu = NULL;
     printf("native-p4 notify=%d '%s' mouse_free=%d errors=%d\n", g_notify_count, g_notice_text, g_in_mouse_free, runtime_mods_error_count("native-p4"));
     CHECK(g_notify_count == 1);
-    CHECK(strstr(g_notice_text, "down=1 pressed=1 key=Space mouse=100.5/1/1 btn2=1 guest=1/42 sticks=-1.0/0.0/1.0/0.0 touch=1/320/240 fp=1") != NULL);
+    CHECK(strstr(g_notice_text, "down=1 pressed=1 key=Space mouse=100.5/1/1 btn2=1 guest=1/42 sticks=-1.0/0.0/1.0/0.0 touch=1/320/240 fp=1 raw=1") != NULL);
     CHECK(g_in_mouse_free == 0);
+    CHECK(runtime_mods_error_count("native-p4") == 0);
+    // Native hook call-frame: game.hit entry SP 0x10000000 -> extended index 8 mapped, index 1028 (0x10001000) rejected.
+    CHECK(hit_call(5, 3, 2) == 23);
     CHECK(runtime_mods_error_count("native-p4") == 0);
     // Removing the HUD shifts the visible page to index 0, not its handle.
     runtime_mods_ui_panel_close(0);
@@ -5786,6 +8729,879 @@ static void test_interleaved_hit_index(void) {
     }
 }
 
+// ---- B1.2b identity mapping tests -----------------------------------------------------------------------------------
+// Logical keys, .identity/mapping.json (schema/version/digest/content_hash), reservations, identity conflicts and the
+// schema-2 identity report. Expected digests/hashes are recomputed independently with updater/sha256.c.
+#define IDENT_META_SCALE "{\"logical_key\":\"scale\",\"id\":\"ident-a:zeta\",\"aliases\":[\"b\",\"a\",\"a\"],\"name\":\"Scale\"}"
+#define IDENT_META_SCALE2 "{\"logical_key\":\"scale\",\"id\":\"ident-a:scale2\",\"aliases\":[\"z\"],\"name\":\"Scale v2\"}"
+
+static void ident_sha(const char *data, size_t len, char out[40]) {
+    Sha256 s;
+    char hex[65];
+    sha256_init(&s);
+    if (len) sha256_update(&s, data, len);
+    sha256_hex(&s, hex);
+    memcpy(out, "sha256:", 7);
+    memcpy(out + 7, hex, 32);
+    out[39] = 0;
+}
+static int test_rmdir_p(const char *p) {
+#if defined(_WIN32)
+    return _rmdir(p);
+#else
+    return rmdir(p);
+#endif
+}
+static void ident_path(char *out, size_t cap, const char *suffix) {
+    snprintf(out, cap, "%s/.identity/%s", g_mods, suffix);
+}
+static void ident_clean(void) {
+    char p[1400];
+    ident_path(p, sizeof p, "mapping.json.tmp");
+    remove(p);
+    test_rmdir_p(p);
+    ident_path(p, sizeof p, "mapping.json");
+    remove(p);
+    snprintf(p, sizeof p, "%s/.identity", g_mods);
+    test_rmdir_p(p);
+}
+static void ident_mkdir(const char *rel) {
+    char p[1400];
+    snprintf(p, sizeof p, "%s/%s", g_mods, rel);
+    mkdir(p, 0755);
+}
+static int ident_exists(void) {
+    char p[1400];
+    ident_path(p, sizeof p, "mapping.json");
+    struct stat st;
+    return stat(p, &st) == 0;
+}
+static int ident_dir_exists(void) {
+    char p[1400];
+    snprintf(p, sizeof p, "%s/.identity", g_mods);
+    struct stat st;
+    return stat(p, &st) == 0;
+}
+static int ident_read(char *out, size_t cap) {
+    char p[1400];
+    ident_path(p, sizeof p, "mapping.json");
+    return read_log_file(p, out, cap);
+}
+// Independent digest check: hash the entries array bytes taken from the file and compare with the file's digest.
+static int ident_file_digest_matches(const char *txt) {
+    const char *e = strstr(txt, "\"entries\":");
+    if (!e) return 0;
+    const char *arr = e + strlen("\"entries\":");
+    if (*arr != '[') return 0;
+    const char *end = strrchr(arr, ']');
+    if (!end) return 0;
+    char got[40];
+    ident_sha(arr, (size_t)(end - arr + 1), got);
+    const char *d = strstr(txt, "\"digest\":\"");
+    if (!d) return 0;
+    return !strncmp(d + 10, got, 39) && d[10 + 39] == '"';
+}
+// Writes a canonical mapping file from entries-array content (one object or comma-separated objects, already sorted).
+static void ident_write_mapping(const char *entries, int version) {
+    char digest[40], arr[16384], buf[16600];
+    snprintf(arr, sizeof arr, "[%s]", entries);
+    ident_sha(arr, strlen(arr), digest);
+    snprintf(buf, sizeof buf, "{\"schema\":1,\"mapping_version\":%d,\"digest\":\"%s\",\"entries\":%s}\n", version, digest,
+             arr);
+    put(".identity/mapping.json", buf);
+}
+static void ident_escape_lua(const char *s, char *out, size_t cap) {
+    size_t w = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p && w + 8 < cap; ++p) {
+        if (*p == '\\' || *p == '"') { out[w++] = '\\'; out[w++] = (char)*p; }
+        else if (*p == '\n') { out[w++] = '\\'; out[w++] = 'n'; }
+        else if (*p == '\r') { out[w++] = '\\'; out[w++] = 'r'; }
+        else out[w++] = (char)*p;
+    }
+    out[w] = 0;
+}
+static void ident_reset_notify(void) {
+    g_notify_count = 0;
+    g_notice_title[0] = 0;
+    g_notice_text[0] = 0;
+}
+static int ident_notify_ok(void) {
+    return g_notify_count == 1 && !strcmp(g_notice_title, "ident") && !strcmp(g_notice_text, "ok|");
+}
+static int ident_notify_err(const char *needle) {
+    if (g_notify_count != 1 || strcmp(g_notice_title, "ident") || strncmp(g_notice_text, "err|", 4)) return 0;
+    return !needle || strstr(g_notice_text, needle) != NULL;
+}
+// Lua mod: claim (kind,id) then rm.content_meta(kind,id,meta); notify "ok|" or "err|<error>".
+static void ident_mod_meta(const char *id, const char *kind, uint32_t cid, const char *meta) {
+    char esc[2048], lua[3072];
+    ident_escape_lua(meta, esc, sizeof esc);
+    snprintf(lua, sizeof lua,
+             "local ok,err=rm.content_claim('%s',%u)\n"
+             "if not ok then rm.notify('ident','claim|'..tostring(err)); return end\n"
+             "local mok,merr=rm.content_meta('%s',%u,\"%s\")\n"
+             "rm.notify('ident',(mok and 'ok' or 'err')..'|'..tostring(merr or ''))\n",
+             kind, (unsigned)cid, kind, (unsigned)cid, esc);
+    mod(id, "", lua);
+}
+static void ident_mod_lua(const char *id, const char *fmt, ...) {
+    char lua[4096];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(lua, sizeof lua, fmt, ap);
+    va_end(ap);
+    mod(id, "", lua);
+}
+
+static void test_identity_mapping(void) {
+    printf("\n== B1.2b identity mapping: logical keys, mapping.json/version/digest, reservations, conflicts, report ==\n");
+    // No earlier (unkeyed) scenario may create a mapping file: unkeyed meta never creates .identity/mapping.json.
+    CHECK(!ident_exists() && !ident_dir_exists());
+    ident_clean();
+    setup_fake_player();
+    const char *a_ids[] = {"ident-a"};
+
+    // ---- A: keyed Lua meta binds mapping + file/version/digest/entry; report; restart persistence/idempotence --------
+    {
+        char map[8192], entry[1400], h[40], digest[40], expect[2048], want[2600];
+        ident_reset_notify();
+        ident_sha(IDENT_META_SCALE, strlen(IDENT_META_SCALE), h);
+        ident_mod_meta("ident-a", "item", 3540, IDENT_META_SCALE);
+        start(a_ids, 1);
+        printf("identity A: loaded=%d failed=%d notice=%s\n", runtime_mods_loaded_count(), runtime_mods_failed_count(),
+               g_notice_text);
+        CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
+        CHECK(ident_notify_ok());
+        const char *owner = NULL;
+        const char *j = rm_host_content_meta_get("item", 3540, &owner);
+        CHECK(j && !strcmp(j, IDENT_META_SCALE) && owner && !strcmp(owner, "ident-a"));
+        CHECK(ident_read(map, sizeof map) > 0 && json_valid(map) && ident_file_digest_matches(map));
+        snprintf(entry, sizeof entry,
+                 "{\"owner\":\"ident-a\",\"kind\":\"item\",\"key\":\"ident-a/item/scale\",\"id\":3540,"
+                 "\"legacy_ids\":[],\"aliases\":[\"a\",\"b\",\"ident-a:zeta\"],\"status\":\"active\","
+                 "\"content_hash\":\"%s\"}",
+                 h);
+        {
+            char arr[1500];
+            snprintf(arr, sizeof arr, "[%s]", entry);
+            ident_sha(arr, strlen(arr), digest);
+        }
+        snprintf(expect, sizeof expect,
+                 "{\"schema\":1,\"mapping_version\":1,\"digest\":\"%s\",\"entries\":[%s]}\n", digest, entry);
+        CHECK(!strcmp(map, expect));
+        printf("identity mapping sample: %s", map);
+        save_report();
+        snprintf(want, sizeof want,
+                 "\"identity\":{\"mapping_version\":1,\"digest\":\"%s\",\"implemented\":true,\n\"entries\":[\n"
+                 "{\"owner\":\"ident-a\",\"kind\":\"item\",\"id\":3540,\"key\":\"ident-a/item/scale\",\"status\":\"active\","
+                 "\"aliases\":[\"a\",\"b\",\"ident-a:zeta\"],\"legacy_ids\":[],\"content_hash\":\"%s\"}],\n"
+                 "\"conflicts\":[],\n\"unresolved\":[]}",
+                 digest, h);
+        CHECK(strstr(report_json, want) != NULL);
+        CHECK(strstr(report_json, "\"resources\":{\"effects_owners\":[],\"guest_blocks\":0,\"ldn_sockets\":[],\"claims\":1,") != NULL);
+        printf("identity report sample: %s\n", want);
+        stop();
+        // Restart on the same directory: same mod claims the same id and re-binds the same key/meta -> idempotent:
+        // mapping version/digest/file stay unchanged, no rewrite.
+        ident_reset_notify();
+        start(a_ids, 1);
+        CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0 && ident_notify_ok());
+        CHECK(ident_read(map, sizeof map) > 0 && !strcmp(map, expect));
+        CHECK(runtime_mods_conflicts_count(RM_CONFLICT_IDENTITY) == 0 &&
+              runtime_mods_conflicts_count(RM_CONFLICT_CONTENT_CLAIM) == 0);
+        save_report();
+        CHECK(strstr(report_json, want) != NULL);
+        stop();
+    }
+
+    // ---- B: same entry update: aliases/content_hash changed -> version++/digest/file update ----------------------------
+    {
+        char entries[1400], map[8192], entry[1400], h0[40], h[40], digest[40], expect[2048];
+        ident_clean();
+        ident_sha(IDENT_META_SCALE, strlen(IDENT_META_SCALE), h0);
+        snprintf(entries, sizeof entries,
+                 "{\"owner\":\"ident-a\",\"kind\":\"item\",\"key\":\"ident-a/item/scale\",\"id\":3540,"
+                 "\"legacy_ids\":[],\"aliases\":[\"a\",\"b\",\"ident-a:zeta\"],\"status\":\"active\","
+                 "\"content_hash\":\"%s\"}",
+                 h0);
+        ident_write_mapping(entries, 1);
+        ident_reset_notify();
+        ident_sha(IDENT_META_SCALE2, strlen(IDENT_META_SCALE2), h);
+        ident_mod_meta("ident-a", "item", 3540, IDENT_META_SCALE2);
+        start(a_ids, 1);
+        CHECK(runtime_mods_loaded_count() == 1 && ident_notify_ok());
+        snprintf(entry, sizeof entry,
+                 "{\"owner\":\"ident-a\",\"kind\":\"item\",\"key\":\"ident-a/item/scale\",\"id\":3540,"
+                 "\"legacy_ids\":[],\"aliases\":[\"ident-a:scale2\",\"z\"],\"status\":\"active\","
+                 "\"content_hash\":\"%s\"}",
+                 h);
+        {
+            char arr[1500];
+            snprintf(arr, sizeof arr, "[%s]", entry);
+            ident_sha(arr, strlen(arr), digest);
+        }
+        snprintf(expect, sizeof expect,
+                 "{\"schema\":1,\"mapping_version\":2,\"digest\":\"%s\",\"entries\":[%s]}\n", digest, entry);
+        CHECK(ident_read(map, sizeof map) > 0 && !strcmp(map, expect) && ident_file_digest_matches(map) && json_valid(map));
+        save_report();
+        CHECK(strstr(report_json, "\"mapping_version\":2,") != NULL);
+        CHECK(strstr(report_json, "\"aliases\":[\"ident-a:scale2\",\"z\"]") != NULL && strstr(report_json, h) != NULL);
+        stop();
+    }
+
+    // ---- C: unkeyed follow-up meta on an existing entry keeps key/status, updates content_hash/aliases ----------------
+    {
+        char map[8192], entry[1400], h[40];
+        ident_clean();
+        ident_reset_notify();
+        ident_mod_meta("ident-a", "item", 3540, IDENT_META_SCALE);
+        start(a_ids, 1);
+        CHECK(runtime_mods_loaded_count() == 1 && ident_notify_ok());
+        stop();
+        // C1: valid JSON, no logical_key, string id = alias -> key kept, aliases recomputed to the string id, hash updated.
+        const char *c1 = "{\"id\":\"ident-a:zeta\",\"name\":\"Scale v3\"}";
+        ident_sha(c1, strlen(c1), h);
+        ident_reset_notify();
+        ident_mod_meta("ident-a", "item", 3540, c1);
+        start(a_ids, 1);
+        CHECK(runtime_mods_loaded_count() == 1 && ident_notify_ok());
+        snprintf(entry, sizeof entry,
+                 "{\"owner\":\"ident-a\",\"kind\":\"item\",\"key\":\"ident-a/item/scale\",\"id\":3540,"
+                 "\"legacy_ids\":[],\"aliases\":[\"ident-a:zeta\"],\"status\":\"active\",\"content_hash\":\"%s\"}",
+                 h);
+        CHECK(ident_read(map, sizeof map) > 0 && strstr(map, "\"mapping_version\":2,") && strstr(map, entry) &&
+              ident_file_digest_matches(map) && json_valid(map));
+        stop();
+        // C2: private/non-JSON meta -> hash updated, existing aliases preserved (no alias declaration to apply).
+        const char *c2 = "PRIVATE-IDENT";
+        ident_sha(c2, strlen(c2), h);
+        ident_reset_notify();
+        ident_mod_meta("ident-a", "item", 3540, c2);
+        start(a_ids, 1);
+        CHECK(runtime_mods_loaded_count() == 1 && ident_notify_ok());
+        snprintf(entry, sizeof entry,
+                 "{\"owner\":\"ident-a\",\"kind\":\"item\",\"key\":\"ident-a/item/scale\",\"id\":3540,"
+                 "\"legacy_ids\":[],\"aliases\":[\"ident-a:zeta\"],\"status\":\"active\",\"content_hash\":\"%s\"}",
+                 h);
+        CHECK(ident_read(map, sizeof map) > 0 && strstr(map, "\"mapping_version\":3,") && strstr(map, entry) &&
+              ident_file_digest_matches(map) && json_valid(map));
+        {
+            const char *owner = NULL;
+            const char *j = rm_host_content_meta_get("item", 3540, &owner);
+            CHECK(j && !strcmp(j, c2) && owner && !strcmp(owner, "ident-a"));
+        }
+        stop();
+        // C3: valid JSON without aliases/id -> aliases recomputed to [] (key still kept), hash updated.
+        const char *c3 = "{\"name\":\"Scale v5\"}";
+        ident_sha(c3, strlen(c3), h);
+        ident_reset_notify();
+        ident_mod_meta("ident-a", "item", 3540, c3);
+        start(a_ids, 1);
+        CHECK(runtime_mods_loaded_count() == 1 && ident_notify_ok());
+        snprintf(entry, sizeof entry,
+                 "{\"owner\":\"ident-a\",\"kind\":\"item\",\"key\":\"ident-a/item/scale\",\"id\":3540,"
+                 "\"legacy_ids\":[],\"aliases\":[],\"status\":\"active\",\"content_hash\":\"%s\"}",
+                 h);
+        CHECK(ident_read(map, sizeof map) > 0 && strstr(map, "\"mapping_version\":4,") && strstr(map, entry) &&
+              ident_file_digest_matches(map) && json_valid(map));
+        save_report();
+        CHECK(strstr(report_json, "\"mapping_version\":4,") != NULL &&
+              strstr(report_json, "\"aliases\":[],\"legacy_ids\":[]") != NULL);
+        stop();
+    }
+
+    // ---- D: no logical_key -> unkeyed (numeric/string id never creates a key); keyed meta later binds ----------------
+    {
+        char map[8192], hh[40], ent[600];
+        ident_clean();
+        ident_reset_notify();
+        ident_mod_lua("ident-unkeyed",
+                      "local function put(id,j)\n"
+                      "  local ok,err=rm.content_claim('item',id)\n"
+                      "  assert(ok,err)\n"
+                      "  local m,e=rm.content_meta('item',id,j)\n"
+                      "  assert(m,e)\n"
+                      "end\n"
+                      "put(28673,'{\"id\":123,\"name\":\"numeric id\"}')\n"
+                      "put(28674,'{\"id\":\"123\",\"name\":\"numeric string id\"}')\n"
+                      "put(28675,'{\"id\":\"ident-unkeyed:str\",\"name\":\"string id\"}')\n"
+                      "put(28676,'PRIVATE-UNKEYED')\n"
+                      "rm.notify('ident','unkeyed-ok')\n");
+        const char *ids[] = {"ident-unkeyed"};
+        start(ids, 1);
+        CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
+        CHECK(g_notify_count == 1 && !strcmp(g_notice_title, "ident") && !strcmp(g_notice_text, "unkeyed-ok"));
+        CHECK(!ident_exists() && !ident_dir_exists());
+        const char *owner = NULL;
+        const char *j = NULL;
+        CHECK((j = rm_host_content_meta_get("item", 28673, &owner)) && !strcmp(j, "{\"id\":123,\"name\":\"numeric id\"}"));
+        CHECK((j = rm_host_content_meta_get("item", 28674, &owner)) && !strcmp(j, "{\"id\":\"123\",\"name\":\"numeric string id\"}"));
+        CHECK((j = rm_host_content_meta_get("item", 28675, &owner)) && strstr(j, "ident-unkeyed:str") != NULL);
+        CHECK((j = rm_host_content_meta_get("item", 28676, &owner)) && !strcmp(j, "PRIVATE-UNKEYED"));
+        save_report();
+        CHECK(strstr(report_json,
+                     "\"identity\":{\"mapping_version\":0,\"digest\":\"" EMPTY_MAP_DIGEST "\",\"implemented\":true,\n"
+                     "\"entries\":[\n"
+                     "{\"owner\":\"ident-unkeyed\",\"kind\":\"item\",\"id\":28673,\"key\":null,\"status\":\"unkeyed\"},\n"
+                     "{\"owner\":\"ident-unkeyed\",\"kind\":\"item\",\"id\":28674,\"key\":null,\"status\":\"unkeyed\"},\n"
+                     "{\"owner\":\"ident-unkeyed\",\"kind\":\"item\",\"id\":28675,\"key\":null,\"status\":\"unkeyed\"},\n"
+                     "{\"owner\":\"ident-unkeyed\",\"kind\":\"item\",\"id\":28676,\"key\":null,\"status\":\"unkeyed\"}],\n"
+                     "\"conflicts\":[],\n\"unresolved\":[]}") != NULL);
+        stop();
+        // Same owner + unkeyed meta before ever keyed: unkeyed, no mapping; a later keyed meta binds the entry.
+        ident_reset_notify();
+        ident_mod_meta("ident-a", "item", 3540, "{\"id\":\"ident-a:pre\"}");
+        start(a_ids, 1);
+        CHECK(runtime_mods_loaded_count() == 1 && ident_notify_ok());
+        CHECK(!ident_exists() && !ident_dir_exists());
+        stop();
+        const char *later = "{\"logical_key\":\"later\",\"id\":\"ident-a:later\"}";
+        ident_reset_notify();
+        ident_mod_meta("ident-a", "item", 3540, later);
+        start(a_ids, 1);
+        CHECK(runtime_mods_loaded_count() == 1 && ident_notify_ok());
+        ident_sha(later, strlen(later), hh);
+        snprintf(ent, sizeof ent,
+                 "{\"owner\":\"ident-a\",\"kind\":\"item\",\"key\":\"ident-a/item/later\",\"id\":3540,"
+                 "\"legacy_ids\":[],\"aliases\":[\"ident-a:later\"],\"status\":\"active\",\"content_hash\":\"%s\"}",
+                 hh);
+        CHECK(ident_read(map, sizeof map) > 0 && json_valid(map) && ident_file_digest_matches(map) &&
+              strstr(map, "\"mapping_version\":1,") && strstr(map, ent));
+        stop();
+        ident_clean();
+    }
+
+    // ---- E: numeric-string id is not an alias; invalid keyed declarations are rejected without side effects -------
+    {
+        char map[2048], entry[700], hh[40];
+        ident_clean();
+        const char *plain = "{\"logical_key\":\"plain\",\"id\":\"123\"}";
+        ident_sha(plain, strlen(plain), hh);
+        ident_reset_notify();
+        ident_mod_meta("ident-a", "item", 3540, plain);
+        start(a_ids, 1);
+        CHECK(runtime_mods_loaded_count() == 1 && ident_notify_ok());
+        snprintf(entry, sizeof entry,
+                 "{\"owner\":\"ident-a\",\"kind\":\"item\",\"key\":\"ident-a/item/plain\",\"id\":3540,"
+                 "\"legacy_ids\":[],\"aliases\":[],\"status\":\"active\",\"content_hash\":\"%s\"}",
+                 hh);
+        CHECK(ident_read(map, sizeof map) > 0 && strstr(map, entry) && ident_file_digest_matches(map) && json_valid(map));
+        stop();
+        ident_clean();
+        ident_reset_notify();
+        // A single mod tries each invalid declaration; all must fail with the documented error and leave no mapping
+        // file/entry; an unkeyed meta with invalid aliases keeps the old behavior (accepted, no mapping).
+        ident_mod_lua("ident-a",
+                      "assert(rm.content_claim('item',29440))\n"
+                      "local ok,err=rm.content_meta('item',29440,'{\"logical_key\":7}')\n"
+                      "assert(not ok and err and err:find('logical_key must be a string',1,true), tostring(err))\n"
+                      "ok,err=rm.content_meta('item',29440,'{\"logical_key\":\"bad/key\"}')\n"
+                      "assert(not ok and err and err:find('logical_key must match',1,true), tostring(err))\n"
+                      "ok,err=rm.content_meta('item',29440,'{\"logical_key\":\"'..string.rep('a',65)..'\"}')\n"
+                      "assert(not ok and err and err:find('logical_key must match',1,true), tostring(err))\n"
+                      "ok,err=rm.content_meta('item',29440,'{\"logical_key\":\"ok\",\"aliases\":\"nope\"}')\n"
+                      "assert(not ok and err and err:find('aliases must be an array',1,true), tostring(err))\n"
+                      "ok,err=rm.content_meta('item',29440,'{\"logical_key\":\"ok\",\"aliases\":[1]}')\n"
+                      "assert(not ok and err and err:find('aliases must be an array',1,true), tostring(err))\n"
+                      "ok,err=rm.content_meta('item',29440,'{\"logical_key\":\"ok\",\"aliases\":[\"\"]}')\n"
+                      "assert(not ok and err and err:find('alias must be 1..128',1,true), tostring(err))\n"
+                      "ok,err=rm.content_meta('item',29440,'{\"logical_key\":\"ok\",\"aliases\":[\"'..string.rep('b',129)..'\"]}')\n"
+                      "assert(not ok and err and err:find('alias must be 1..128',1,true), tostring(err))\n"
+                      "ok,err=rm.content_meta('item',29440,'{\"logical_key\":\"ok\",\"aliases\":[\"1\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\"],\"id\":\"ident-a:nine\"}')\n"
+                      "assert(not ok and err and err:find('too many aliases',1,true), tostring(err))\n"
+                      "assert(rm.content_claim('item',29441))\n"
+                      "local m,e=rm.content_meta('item',29441,'{\"aliases\":\"weird\",\"id\":123}')\n"
+                      "assert(m,e)\n"
+                      "rm.notify('ident','invalid-ok')\n");
+        start(a_ids, 1);
+        CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
+        CHECK(g_notify_count == 1 && !strcmp(g_notice_title, "ident") && !strcmp(g_notice_text, "invalid-ok"));
+        CHECK(!ident_exists() && !ident_dir_exists());
+        CHECK(runtime_mods_conflicts_count(RM_CONFLICT_IDENTITY) == 0);
+        const char *owner = NULL;
+        CHECK(rm_host_content_meta_get("item", 29440, &owner) == NULL);
+        const char *j = rm_host_content_meta_get("item", 29441, &owner);
+        CHECK(j && !strcmp(j, "{\"aliases\":\"weird\",\"id\":123}"));
+        save_report();
+        CHECK(strstr(report_json, "\"implemented\":true") != NULL && strstr(report_json, "\"mapping_version\":0,") != NULL &&
+              strstr(report_json, "\"key\":null,\"status\":\"unkeyed\"") != NULL);
+        stop();
+        ident_clean();
+    }
+
+    // ---- F: reservations: explicit claim reserved conflict, auto alloc skips, same owner allowed, legacy ids -------
+    {
+        char entries[1400], seed_hash[40], map[8192], before[8192], want[1600];
+        ident_clean();
+        ident_sha("{}", 2, seed_hash);
+        snprintf(entries, sizeof entries,
+                 "{\"owner\":\"seed-owner\",\"kind\":\"item\",\"key\":\"seed-owner/item/scale\",\"id\":28672,"
+                 "\"legacy_ids\":[28656],\"aliases\":[],\"status\":\"active\",\"content_hash\":\"%s\"}",
+                 seed_hash);
+        ident_write_mapping(entries, 3);
+        CHECK(ident_read(before, sizeof before) > 0 && json_valid(before) && ident_file_digest_matches(before));
+        // Install seed-owner as a known-but-disabled mod so its effective status is deterministic ("disabled") even
+        // when the suite reruns on a mods directory left by a previous run (leak-runtime-mod reruns the binary).
+        mod("seed-owner", "", "return 1");
+        // F1: another owner cannot explicitly claim the primary or the legacy reserved id.
+        ident_reset_notify();
+        ident_mod_lua("ident-other",
+                      "local c,e=rm.content_claim('item',28656)\n"
+                      "rm.notify('ident',(c and 'ok' or 'err')..'|'..tostring(e or ''))\n");
+        const char *other[] = {"ident-other"};
+        start(other, 1);
+        printf("identity F1: loaded=%d notice=%s\n", runtime_mods_loaded_count(), g_notice_text);
+        CHECK(runtime_mods_loaded_count() == 1 && ident_notify_err("reserved by mapping legacy_ids"));
+        CHECK(strstr(g_notice_text, "owner seed-owner") && strstr(g_notice_text, "key seed-owner/item/scale"));
+        CHECK(runtime_mods_conflicts_count(RM_CONFLICT_CONTENT_CLAIM) == 1 &&
+              runtime_mods_conflicts_count(RM_CONFLICT_IDENTITY) == 0);
+        save_report();
+        snprintf(want, sizeof want,
+                 "\"entries\":[\n{\"owner\":\"seed-owner\",\"kind\":\"item\",\"id\":28672,\"key\":\"seed-owner/item/scale\","
+                 "\"status\":\"disabled\",\"aliases\":[],\"legacy_ids\":[28656],\"content_hash\":\"%s\"}],\n",
+                 seed_hash);
+        CHECK(strstr(report_json, want) != NULL);
+        CHECK(strstr(report_json, "\"conflicts\":[\n{\"class\":\"numeric\",\"kind\":\"item\",\"id\":28656,\"owners\":[\"seed-owner\",\"ident-other\"]}],\n\"unresolved\":[]}") != NULL);
+        CHECK(strstr(report_json, "\"kind\":\"content_claim\",\"earlier\":\"seed-owner\",\"owner\":\"ident-other\",\"type\":\"item\",\"id\":28656,\"reserved\":true,\"key\":\"seed-owner/item/scale\"}") != NULL);
+        CHECK(ident_read(map, sizeof map) > 0 && !strcmp(map, before));
+        stop();
+        // F2: primary reservation conflict + auto allocation skips reserved ids (primary/legacy) for another owner.
+        ident_reset_notify();
+        ident_mod_lua("ident-other",
+                      "local c,e=rm.content_claim('item',28672)\n"
+                      "local a,ae=rm.content_alloc('item',28672,28680)\n"
+                      "rm.notify('ident',(c and 'ok' or 'err')..'|'..tostring(e or 'nil')..'|'..tostring(a)..'|'..tostring(ae or 'nil'))\n");
+        start(other, 1);
+        printf("identity F2: notice=%s\n", g_notice_text);
+        CHECK(runtime_mods_loaded_count() == 1 && !strncmp(g_notice_text, "err|", 4));
+        CHECK(strstr(g_notice_text, "reserved by mapping for owner seed-owner") &&
+              strstr(g_notice_text, "key seed-owner/item/scale") && strstr(g_notice_text, "|28673|nil"));
+        CHECK(runtime_mods_conflicts_count(RM_CONFLICT_CONTENT_CLAIM) == 1);
+        save_report();
+        snprintf(want, sizeof want,
+                 "\"entries\":[\n{\"owner\":\"seed-owner\",\"kind\":\"item\",\"id\":28672,\"key\":\"seed-owner/item/scale\","
+                 "\"status\":\"disabled\",\"aliases\":[],\"legacy_ids\":[28656],\"content_hash\":\"%s\"},\n"
+                 "{\"owner\":\"ident-other\",\"kind\":\"item\",\"id\":28673,\"key\":null,\"status\":\"unkeyed\"}],\n"
+                 "\"conflicts\":[\n{\"class\":\"numeric\",\"kind\":\"item\",\"id\":28672,\"owners\":[\"seed-owner\",\"ident-other\"]}],\n"
+                 "\"unresolved\":[]}",
+                 seed_hash);
+        CHECK(strstr(report_json, want) != NULL);
+        CHECK(strstr(report_json, "\"kind\":\"content_claim\",\"earlier\":\"seed-owner\",\"owner\":\"ident-other\",\"type\":\"item\",\"id\":28672,\"reserved\":true,\"key\":\"seed-owner/item/scale\"}") != NULL);
+        CHECK(ident_read(map, sizeof map) > 0 && !strcmp(map, before));
+        stop();
+        // F3: the owner may claim its reserved primary + legacy id explicitly; auto allocation still skips its own
+        // reserved id (alloc returns 28673, not 28672); an unkeyed claim on the legacy id is covered by the mapping.
+        ident_reset_notify();
+        ident_mod_lua("seed-owner",
+                      "local c1,e1=rm.content_claim('item',28672)\n"
+                      "local c2,e2=rm.content_claim('item',28656)\n"
+                      "local a,ae=rm.content_alloc('item',28672,28680)\n"
+                      "rm.notify('ident',tostring(c1)..'|'..tostring(e1 or 'nil')..'|'..tostring(c2)..'|'..tostring(e2 or 'nil')..'|'..tostring(a)..'|'..tostring(ae or 'nil'))\n");
+        const char *seeds[] = {"seed-owner"};
+        start(seeds, 1);
+        printf("identity F3: notice=%s\n", g_notice_text);
+        CHECK(runtime_mods_loaded_count() == 1 && !strcmp(g_notice_text, "true|nil|true|nil|28673|nil"));
+        CHECK(runtime_mods_conflicts_count(RM_CONFLICT_CONTENT_CLAIM) == 0 &&
+              runtime_mods_conflicts_count(RM_CONFLICT_IDENTITY) == 0);
+        save_report();
+        snprintf(want, sizeof want,
+                 "\"entries\":[\n{\"owner\":\"seed-owner\",\"kind\":\"item\",\"id\":28672,\"key\":\"seed-owner/item/scale\","
+                 "\"status\":\"active\",\"aliases\":[],\"legacy_ids\":[28656],\"content_hash\":\"%s\"},\n"
+                 "{\"owner\":\"seed-owner\",\"kind\":\"item\",\"id\":28673,\"key\":null,\"status\":\"unkeyed\"}],\n"
+                 "\"conflicts\":[],\n\"unresolved\":[]}",
+                 seed_hash);
+        CHECK(strstr(report_json, want) != NULL);
+        CHECK(strstr(report_json, "\"resources\":{\"effects_owners\":[],\"guest_blocks\":0,\"ldn_sockets\":[],\"claims\":3,") != NULL);
+        CHECK(ident_read(map, sizeof map) > 0 && !strcmp(map, before));
+        stop();
+        // F4: native content claim with id=0 (rm_host_content_claim_auto) skips mapping-reserved ids even for the
+        // owner; the mapping entry is untouched (the native metas carry no logical_key).
+        ident_clean();
+        ident_sha("{}", 2, seed_hash);
+        snprintf(entries, sizeof entries,
+                 "{\"owner\":\"native-content\",\"kind\":\"trait\",\"key\":\"native-content/trait/seed\",\"id\":256,"
+                 "\"legacy_ids\":[],\"aliases\":[],\"status\":\"active\",\"content_hash\":\"%s\"}",
+                 seed_hash);
+        ident_write_mapping(entries, 1);
+        CHECK(ident_read(before, sizeof before) > 0 && json_valid(before) && ident_file_digest_matches(before));
+        ident_reset_notify();
+        const char *nids[] = {"registry-native-meta", "native-content"};
+        start(nids, 2);
+        printf("identity F4: loaded=%d failed=%d notices=%d last=%s/%s\n", runtime_mods_loaded_count(),
+               runtime_mods_failed_count(), g_notify_count, g_notice_title, g_notice_text);
+        CHECK(runtime_mods_loaded_count() == 2 && runtime_mods_failed_count() == 0);
+        CHECK(g_notify_count == 2 && !strcmp(g_notice_title, "native-content") && !strcmp(g_notice_text, "ok"));
+        {
+            const char *owner = NULL;
+            CHECK(rm_host_content_meta_get("trait", 256, &owner) == NULL);  // reserved -> auto alloc skipped it
+            const char *tj = rm_host_content_meta_get("trait", 257, &owner);
+            CHECK(tj && strstr(tj, "native:trait") && owner && !strcmp(owner, "native-content"));
+        }
+        CHECK(ident_read(map, sizeof map) > 0 && !strcmp(map, before));
+        save_report();
+        CHECK(strstr(report_json, "{\"owner\":\"native-content\",\"kind\":\"trait\",\"id\":256,\"key\":\"native-content/trait/seed\",\"status\":\"active\",\"aliases\":[],\"legacy_ids\":[],\"content_hash\":\"") != NULL);
+        CHECK(strstr(report_json, "{\"owner\":\"native-content\",\"kind\":\"trait\",\"id\":257,\"key\":null,\"status\":\"unkeyed\"}") != NULL);
+        {
+            // Report entries sort by canonical kind name, then id: custom, item, trait (mapped 256, unkeyed 257),
+            // weapon_piece (0x7f70 then 0x7f71).
+            const char *pc = strstr(report_json, "\"kind\":\"custom\",\"id\":4294967295");
+            const char *pi = strstr(report_json, "\"kind\":\"item\",\"id\":305419896");
+            const char *pt1 = strstr(report_json, "\"kind\":\"trait\",\"id\":256,\"key\":\"native-content/trait/seed\"");
+            const char *pt2 = strstr(report_json, "\"kind\":\"trait\",\"id\":257,\"key\":null");
+            const char *pw1 = strstr(report_json, "\"kind\":\"weapon_piece\",\"id\":32624");
+            const char *pw2 = strstr(report_json, "\"kind\":\"weapon_piece\",\"id\":32625");
+            CHECK(pc && pi && pt1 && pt2 && pw1 && pw2 && pc < pi && pi < pt1 && pt1 < pt2 && pt2 < pw1 && pw1 < pw2);
+        }
+        stop();
+        ident_clean();
+    }
+
+    // ---- G: pre-seeded statuses: reservations for any status, effective disabled/orphan, no boot rewrite ----------
+    {
+        char entries[4096], h[40], map[8192], before[8192];
+        ident_clean();
+        ident_sha("{}", 2, h);
+        int off = 0;
+        off += snprintf(entries + off, sizeof entries - (size_t)off,
+                        "{\"owner\":\"ident-owner\",\"kind\":\"item\",\"key\":\"ident-owner/item/scale\",\"id\":28928,"
+                        "\"legacy_ids\":[],\"aliases\":[],\"status\":\"active\",\"content_hash\":\"%s\"},", h);
+        off += snprintf(entries + off, sizeof entries - (size_t)off,
+                        "{\"owner\":\"disabled-mod\",\"kind\":\"item\",\"key\":\"disabled-mod/item/off\",\"id\":28929,"
+                        "\"legacy_ids\":[],\"aliases\":[],\"status\":\"active\",\"content_hash\":\"%s\"},", h);
+        off += snprintf(entries + off, sizeof entries - (size_t)off,
+                        "{\"owner\":\"ghost-mod\",\"kind\":\"item\",\"key\":\"ghost-mod/item/ghost\",\"id\":28930,"
+                        "\"legacy_ids\":[],\"aliases\":[],\"status\":\"active\",\"content_hash\":\"%s\"},", h);
+        off += snprintf(entries + off, sizeof entries - (size_t)off,
+                        "{\"owner\":\"ident-owner\",\"kind\":\"item\",\"key\":\"ident-owner/item/stored-disabled\",\"id\":28931,"
+                        "\"legacy_ids\":[],\"aliases\":[],\"status\":\"disabled\",\"content_hash\":\"%s\"},", h);
+        off += snprintf(entries + off, sizeof entries - (size_t)off,
+                        "{\"owner\":\"ident-owner\",\"kind\":\"item\",\"key\":\"ident-owner/item/stored-orphan\",\"id\":28932,"
+                        "\"legacy_ids\":[],\"aliases\":[],\"status\":\"orphan\",\"content_hash\":\"%s\"}", h);
+        ident_write_mapping(entries, 4);
+        CHECK(ident_read(before, sizeof before) > 0 && json_valid(before) && ident_file_digest_matches(before));
+        mod("disabled-mod", "", "return 1");  // installed but disabled in this boot (prepare_selection writes # off)
+        ident_reset_notify();
+        // ident-owner claims 28928 (active), 28931 (stored disabled) and 28932 (stored orphan): all reserved by itself.
+        ident_mod_lua("ident-owner",
+                      "assert(rm.content_claim('item',28928))\n"
+                      "assert(rm.content_claim('item',28931))\n"
+                      "assert(rm.content_claim('item',28932))\n");
+        ident_mod_lua("ident-other",
+                      "local c,e=rm.content_claim('item',28929)\n"
+                      "local a,ae=rm.content_alloc('item',28928,28940)\n"
+                      "rm.notify('ident',(c and 'ok' or 'err')..'|'..tostring(e or 'nil')..'|'..tostring(a)..'|'..tostring(ae or 'nil'))\n");
+        const char *ids[] = {"ident-owner", "ident-other"};
+        start(ids, 2);
+        printf("identity G: loaded=%d failed=%d notice=%s\n", runtime_mods_loaded_count(), runtime_mods_failed_count(),
+               g_notice_text);
+        CHECK(runtime_mods_loaded_count() == 2 && runtime_mods_failed_count() == 0);
+        CHECK(!strncmp(g_notice_text, "err|", 4) && strstr(g_notice_text, "reserved by mapping for owner disabled-mod") &&
+              strstr(g_notice_text, "key disabled-mod/item/off") && strstr(g_notice_text, "|28933|nil"));
+        save_report();
+        // Effective status: stored active + owner loaded -> active; stored active + known disabled -> disabled;
+        // stored active + unknown/absent owner -> orphan; stored disabled/orphan are kept verbatim.
+        CHECK(strstr(report_json, "{\"owner\":\"ident-owner\",\"kind\":\"item\",\"id\":28928,\"key\":\"ident-owner/item/scale\",\"status\":\"active\",\"aliases\":[],\"legacy_ids\":[],\"content_hash\":\"") != NULL);
+        CHECK(strstr(report_json, "{\"owner\":\"disabled-mod\",\"kind\":\"item\",\"id\":28929,\"key\":\"disabled-mod/item/off\",\"status\":\"disabled\",\"aliases\":[],\"legacy_ids\":[],\"content_hash\":\"") != NULL);
+        CHECK(strstr(report_json, "{\"owner\":\"ghost-mod\",\"kind\":\"item\",\"id\":28930,\"key\":\"ghost-mod/item/ghost\",\"status\":\"orphan\",\"aliases\":[],\"legacy_ids\":[],\"content_hash\":\"") != NULL);
+        CHECK(strstr(report_json, "{\"owner\":\"ident-owner\",\"kind\":\"item\",\"id\":28931,\"key\":\"ident-owner/item/stored-disabled\",\"status\":\"disabled\",\"aliases\":[],\"legacy_ids\":[],\"content_hash\":\"") != NULL);
+        CHECK(strstr(report_json, "{\"owner\":\"ident-owner\",\"kind\":\"item\",\"id\":28932,\"key\":\"ident-owner/item/stored-orphan\",\"status\":\"orphan\",\"aliases\":[],\"legacy_ids\":[],\"content_hash\":\"") != NULL);
+        CHECK(strstr(report_json, ",\n{\"owner\":\"ident-other\",\"kind\":\"item\",\"id\":28933,\"key\":null,\"status\":\"unkeyed\"}],\n\"conflicts\":[\n{\"class\":\"numeric\",\"kind\":\"item\",\"id\":28929,\"owners\":[\"disabled-mod\",\"ident-other\"]}],\n\"unresolved\":[]}") != NULL);
+        {
+            const char *p1 = strstr(report_json, "\"id\":28928,\"key\":\"ident-owner/item/scale\"");
+            const char *p2 = strstr(report_json, "\"id\":28929,\"key\":\"disabled-mod/item/off\"");
+            const char *p3 = strstr(report_json, "\"id\":28930,\"key\":\"ghost-mod/item/ghost\"");
+            const char *p4 = strstr(report_json, "\"id\":28931,\"key\":\"ident-owner/item/stored-disabled\"");
+            const char *p5 = strstr(report_json, "\"id\":28932,\"key\":\"ident-owner/item/stored-orphan\"");
+            const char *p6 = strstr(report_json, "\"id\":28933,\"key\":null");
+            CHECK(p1 && p2 && p3 && p4 && p5 && p6 && p1 < p2 && p2 < p3 && p3 < p4 && p4 < p5 && p5 < p6);
+        }
+        CHECK(strstr(report_json, "\"resources\":{\"effects_owners\":[],\"guest_blocks\":0,\"ldn_sockets\":[],\"claims\":4,") != NULL);
+        CHECK(ident_read(map, sizeof map) > 0 && !strcmp(map, before));  // report computes effective status; file unchanged
+        stop();
+        // An orphan (ghost owner) reserved id is rejected for another mod as well.
+        ident_reset_notify();
+        ident_mod_meta("ident-other", "item", 28930, "{\"logical_key\":\"ghost-try\"}");
+        const char *other[] = {"ident-other"};
+        start(other, 1);
+        CHECK(runtime_mods_loaded_count() == 1 && g_notify_count == 1 && !strcmp(g_notice_title, "ident") &&
+              !strncmp(g_notice_text, "claim|", 6));
+        CHECK(strstr(g_notice_text, "ghost-mod") && strstr(g_notice_text, "key ghost-mod/item/ghost"));
+        CHECK(ident_read(map, sizeof map) > 0 && !strcmp(map, before));
+        stop();
+        ident_clean();
+    }
+
+    // ---- H: logical-key conflicts: same id/different key, same key/different id, legacy-reserved; rollback ---------
+    {
+        char entries[1400], map[8192], before[8192], seed_hash[40];
+        ident_clean();
+        ident_sha("{}", 2, seed_hash);
+        // H1: (kind,id) already mapped to a different key (same owner) -> identity conflict, mapping/meta unchanged.
+        snprintf(entries, sizeof entries,
+                 "{\"owner\":\"ident-a\",\"kind\":\"item\",\"key\":\"ident-a/item/old\",\"id\":29184,"
+                 "\"legacy_ids\":[],\"aliases\":[],\"status\":\"active\",\"content_hash\":\"%s\"}", seed_hash);
+        ident_write_mapping(entries, 2);
+        ident_read(before, sizeof before);
+        ident_reset_notify();
+        ident_mod_meta("ident-a", "item", 29184, "{\"logical_key\":\"new\",\"id\":\"ident-a:new\"}");
+        start(a_ids, 1);
+        printf("identity H1: notice=%s\n", g_notice_text);
+        CHECK(runtime_mods_loaded_count() == 1 && ident_notify_err("identity conflict:"));
+        CHECK(strstr(g_notice_text, "ident-a/item/old") && strstr(g_notice_text, "ident-a/item/new"));
+        CHECK(runtime_mods_conflicts_count(RM_CONFLICT_IDENTITY) == 1 &&
+              runtime_mods_conflicts_count(RM_CONFLICT_CONTENT_CLAIM) == 0);
+        { const char *owner = NULL; CHECK(rm_host_content_meta_get("item", 29184, &owner) == NULL); }
+        CHECK(ident_read(map, sizeof map) > 0 && !strcmp(map, before));
+        save_report();
+        CHECK(strstr(report_json, "\"entries\":[\n{\"owner\":\"ident-a\",\"kind\":\"item\",\"id\":29184,\"key\":\"ident-a/item/old\",\"status\":\"active\",\"aliases\":[],\"legacy_ids\":[],\"content_hash\":\"") != NULL);
+        CHECK(strstr(report_json, "\"conflicts\":[\n{\"class\":\"identity\",\"kind\":\"item\",\"id\":29184,\"key\":\"ident-a/item/new\",\"owners\":[\"ident-a\"]}],\n\"unresolved\":[]}") != NULL);
+        CHECK(strstr(report_json, "\"kind\":\"identity\",\"earlier\":\"ident-a\",\"owner\":\"ident-a\",\"type\":\"item\",\"id\":29184,\"class\":\"identity\",\"key\":\"ident-a/item/new\",\"owners\":[\"ident-a\"]}") != NULL);
+        stop();
+        // H2: (owner,kind,key) already mapped to a different id -> identity conflict; the uncovered claim shows as unkeyed.
+        ident_clean();
+        snprintf(entries, sizeof entries,
+                 "{\"owner\":\"ident-a\",\"kind\":\"item\",\"key\":\"ident-a/item/scale\",\"id\":29184,"
+                 "\"legacy_ids\":[],\"aliases\":[],\"status\":\"active\",\"content_hash\":\"%s\"}", seed_hash);
+        ident_write_mapping(entries, 2);
+        ident_read(before, sizeof before);
+        ident_reset_notify();
+        ident_mod_meta("ident-a", "item", 29185, "{\"logical_key\":\"scale\",\"id\":\"ident-a:other\"}");
+        start(a_ids, 1);
+        printf("identity H2: notice=%s\n", g_notice_text);
+        CHECK(runtime_mods_loaded_count() == 1 && ident_notify_err("identity conflict:"));
+        CHECK(strstr(g_notice_text, "key ident-a/item/scale is already mapped to item 0x7200") &&
+              strstr(g_notice_text, "cannot bind item 0x7201"));
+        CHECK(runtime_mods_conflicts_count(RM_CONFLICT_IDENTITY) == 1);
+        CHECK(ident_read(map, sizeof map) > 0 && !strcmp(map, before));
+        save_report();
+        CHECK(strstr(report_json, "\"entries\":[\n{\"owner\":\"ident-a\",\"kind\":\"item\",\"id\":29184,\"key\":\"ident-a/item/scale\",\"status\":\"active\",\"aliases\":[],\"legacy_ids\":[],\"content_hash\":\"") != NULL);
+        CHECK(strstr(report_json, ",\n{\"owner\":\"ident-a\",\"kind\":\"item\",\"id\":29185,\"key\":null,\"status\":\"unkeyed\"}],\n\"conflicts\":[\n{\"class\":\"identity\",\"kind\":\"item\",\"id\":29185,\"key\":\"ident-a/item/scale\",\"owners\":[\"ident-a\"]}],\n\"unresolved\":[]}") != NULL);
+        stop();
+        // H3: id is another entry's legacy id -> identity conflict even for the mapping owner; the claim stays covered.
+        ident_clean();
+        snprintf(entries, sizeof entries,
+                 "{\"owner\":\"ident-a\",\"kind\":\"item\",\"key\":\"ident-a/item/scale\",\"id\":29184,"
+                 "\"legacy_ids\":[28656],\"aliases\":[],\"status\":\"active\",\"content_hash\":\"%s\"}", seed_hash);
+        ident_write_mapping(entries, 2);
+        ident_read(before, sizeof before);
+        ident_reset_notify();
+        ident_mod_meta("ident-a", "item", 28656, "{\"logical_key\":\"other\",\"id\":\"ident-a:other\"}");
+        start(a_ids, 1);
+        printf("identity H3: notice=%s\n", g_notice_text);
+        CHECK(runtime_mods_loaded_count() == 1 && ident_notify_err("identity conflict:"));
+        CHECK(strstr(g_notice_text, "reserved by mapping legacy_ids of key ident-a/item/scale") &&
+              strstr(g_notice_text, "0x6ff0"));
+        CHECK(runtime_mods_conflicts_count(RM_CONFLICT_IDENTITY) == 1);
+        { const char *owner = NULL; CHECK(rm_host_content_meta_get("item", 28656, &owner) == NULL); }
+        CHECK(ident_read(map, sizeof map) > 0 && !strcmp(map, before));
+        save_report();
+        CHECK(strstr(report_json, "\"entries\":[\n{\"owner\":\"ident-a\",\"kind\":\"item\",\"id\":29184,\"key\":\"ident-a/item/scale\",\"status\":\"active\",\"aliases\":[],\"legacy_ids\":[28656],\"content_hash\":\"") != NULL);
+        CHECK(strstr(report_json, "\"conflicts\":[\n{\"class\":\"identity\",\"kind\":\"item\",\"id\":28656,\"key\":\"ident-a/item/other\",\"owners\":[\"ident-a\"]}],\n\"unresolved\":[]}") != NULL);
+        CHECK(strstr(report_json, "\"kind\":\"identity\",\"earlier\":\"ident-a\",\"owner\":\"ident-a\",\"type\":\"item\",\"id\":28656,\"class\":\"identity\",\"key\":\"ident-a/item/other\",\"owners\":[\"ident-a\"]}") != NULL);
+        stop();
+        ident_clean();
+    }
+
+    // ---- I: unavailable mapping (corrupt/digest mismatch/duplicates): file untouched, unkeyed works, keyed fails --
+    {
+        char corrupt[] = "{\"schema\":1,\"mapping_version\":1";
+        char log[16384], logpath[1200], map[8192];
+        ident_clean();
+        put(".identity/mapping.json", corrupt);
+        ident_reset_notify();
+        ident_mod_lua("ident-a",
+                      "assert(rm.content_claim('item',29200))\n"
+                      "local m1,me1=rm.content_meta('item',29200,'{\"logical_key\":\"scale\"}')\n"
+                      "assert(rm.content_claim('item',29201))\n"
+                      "local m2,me2=rm.content_meta('item',29201,'{\"id\":\"ident-a:plain\"}')\n"
+                      "rm.notify('ident',(m1 and 'ok' or 'err')..'|'..tostring(me1 or 'nil')..'|'..tostring(m2)..'|'..tostring(me2 or 'nil'))\n");
+        ident_mod_lua("ident-other", "local c,e=rm.content_claim('item',29200)\nassert(not c and e)\n");
+        const char *i1_ids[] = {"ident-a", "ident-other"};
+        snprintf(logpath, sizeof logpath, "obj/runtime-mod-test/identity-unavailable.log");
+        CHECK(capture_log_begin(logpath));
+        start(i1_ids, 2);
+        capture_log_end();
+        printf("identity I1: notice=%s\n", g_notice_text);
+        CHECK(runtime_mods_loaded_count() == 2 && runtime_mods_failed_count() == 0);
+        CHECK(g_notify_count == 1 && strstr(g_notice_text, "err|identity: mapping unavailable:") != NULL &&
+              strstr(g_notice_text, "|true|nil") != NULL);
+        CHECK(read_log_file(logpath, log, sizeof log) > 0 &&
+              strstr(log, "[rm] identity: mapping unavailable: invalid JSON at byte") != NULL);
+        CHECK(ident_read(map, sizeof map) > 0 && !strcmp(map, corrupt));  // never overwritten on load failure
+        const char *owner = NULL;
+        CHECK(rm_host_content_meta_get("item", 29200, &owner) == NULL);
+        const char *j = rm_host_content_meta_get("item", 29201, &owner);
+        CHECK(j && !strcmp(j, "{\"id\":\"ident-a:plain\"}") && owner && !strcmp(owner, "ident-a"));
+        CHECK(runtime_mods_conflicts_count(RM_CONFLICT_IDENTITY) == 0 &&
+              runtime_mods_conflicts_count(RM_CONFLICT_CONTENT_CLAIM) == 1);
+        save_report();
+        // Mapping unavailable: entries are unkeyed active claims; numeric content-claim conflicts are still reported.
+        CHECK(strstr(report_json, "\"identity\":{\"mapping_version\":0,\"digest\":\"\",\"implemented\":false,\n\"entries\":[\n{\"owner\":\"ident-a\",\"kind\":\"item\",\"id\":29200,\"key\":null,\"status\":\"unkeyed\"},\n{\"owner\":\"ident-a\",\"kind\":\"item\",\"id\":29201,\"key\":null,\"status\":\"unkeyed\"}],\n\"conflicts\":[\n{\"class\":\"numeric\",\"kind\":\"item\",\"id\":29200,\"owners\":[\"ident-a\",\"ident-other\"]}],\n\"unresolved\":[]}") != NULL);
+        CHECK(strstr(report_json, "\"kind\":\"content_claim\",\"earlier\":\"ident-a\",\"owner\":\"ident-other\",\"type\":\"item\",\"id\":29200}") != NULL);
+        stop();
+        ident_clean();
+    }
+    {
+        // Digest mismatch: structurally valid file but wrong digest -> unavailable, file unchanged.
+        char entries[1400], bad[1800], before[1800], map[1800], h[40];
+        ident_clean();
+        ident_sha("{}", 2, h);
+        snprintf(entries, sizeof entries,
+                 "{\"owner\":\"ident-a\",\"kind\":\"item\",\"key\":\"ident-a/item/scale\",\"id\":29200,"
+                 "\"legacy_ids\":[],\"aliases\":[],\"status\":\"active\",\"content_hash\":\"%s\"}", h);
+        snprintf(bad, sizeof bad,
+                 "{\"schema\":1,\"mapping_version\":1,\"digest\":\"sha256:00000000000000000000000000000000\",\"entries\":[%s]}\n",
+                 entries);
+        put(".identity/mapping.json", bad);
+        ident_read(before, sizeof before);
+        CHECK(!strcmp(before, bad));
+        ident_reset_notify();
+        ident_mod_meta("ident-a", "item", 29200, "{\"logical_key\":\"scale\"}");
+        start(a_ids, 1);
+        printf("identity I2: notice=%s\n", g_notice_text);
+        CHECK(runtime_mods_loaded_count() == 1 && ident_notify_err("mapping unavailable") &&
+              strstr(g_notice_text, "digest mismatch"));
+        CHECK(ident_read(map, sizeof map) > 0 && !strcmp(map, bad));
+        save_report();
+        CHECK(strstr(report_json, "\"identity\":{\"mapping_version\":0,\"digest\":\"\",\"implemented\":false,\n\"entries\":[\n{\"owner\":\"ident-a\",\"kind\":\"item\",\"id\":29200,\"key\":null,\"status\":\"unkeyed\"}],\n\"conflicts\":[],\n\"unresolved\":[]}") != NULL);
+        stop();
+        ident_clean();
+    }
+    {
+        // Duplicate (kind,id) (valid digest over the duplicate entries): validation failure -> unavailable, unchanged.
+        char entries[1600], before[1800], map[1800], h[40];
+        ident_clean();
+        ident_sha("{}", 2, h);
+        snprintf(entries, sizeof entries,
+                 "{\"owner\":\"ident-a\",\"kind\":\"item\",\"key\":\"ident-a/item/a\",\"id\":29210,"
+                 "\"legacy_ids\":[],\"aliases\":[],\"status\":\"active\",\"content_hash\":\"%s\"},"
+                 "{\"owner\":\"ident-a\",\"kind\":\"item\",\"key\":\"ident-a/item/b\",\"id\":29210,"
+                 "\"legacy_ids\":[],\"aliases\":[],\"status\":\"active\",\"content_hash\":\"%s\"}",
+                 h, h);
+        ident_write_mapping(entries, 1);
+        ident_read(before, sizeof before);
+        ident_reset_notify();
+        ident_mod_meta("ident-a", "item", 29210, "{\"logical_key\":\"a\"}");
+        start(a_ids, 1);
+        printf("identity I3: notice=%s\n", g_notice_text);
+        CHECK(runtime_mods_loaded_count() == 1 && ident_notify_err("mapping unavailable") &&
+              strstr(g_notice_text, "duplicate (kind,id)"));
+        CHECK(ident_read(map, sizeof map) > 0 && !strcmp(map, before));
+        save_report();
+        CHECK(strstr(report_json, "\"implemented\":false") != NULL &&
+              strstr(report_json, "\"key\":null,\"status\":\"unkeyed\"") != NULL);
+        stop();
+        ident_clean();
+    }
+    {
+        // Duplicate full key across two ids: validation failure -> unavailable, file unchanged.
+        char entries[1600], before[1800], map[1800], h[40];
+        ident_clean();
+        ident_sha("{}", 2, h);
+        snprintf(entries, sizeof entries,
+                 "{\"owner\":\"ident-a\",\"kind\":\"item\",\"key\":\"ident-a/item/a\",\"id\":29210,"
+                 "\"legacy_ids\":[],\"aliases\":[],\"status\":\"active\",\"content_hash\":\"%s\"},"
+                 "{\"owner\":\"ident-a\",\"kind\":\"item\",\"key\":\"ident-a/item/a\",\"id\":29211,"
+                 "\"legacy_ids\":[],\"aliases\":[],\"status\":\"active\",\"content_hash\":\"%s\"}",
+                 h, h);
+        ident_write_mapping(entries, 1);
+        ident_read(before, sizeof before);
+        ident_reset_notify();
+        ident_mod_meta("ident-a", "item", 29210, "{\"logical_key\":\"a\"}");
+        start(a_ids, 1);
+        printf("identity I4: notice=%s\n", g_notice_text);
+        CHECK(runtime_mods_loaded_count() == 1 && ident_notify_err("mapping unavailable") &&
+              strstr(g_notice_text, "duplicate key"));
+        CHECK(ident_read(map, sizeof map) > 0 && !strcmp(map, before));
+        stop();
+        ident_clean();
+    }
+
+    // ---- J: mapping save failure rolls back in-memory state/version and preserves the old file ----------------------
+    {
+        // J1: create path: tmp path is a directory -> save fails, entry/version rolled back, no mapping.json appears.
+        char map[8192], h[40], entry[1400];
+        ident_clean();
+        ident_mkdir(".identity");
+        ident_mkdir(".identity/mapping.json.tmp");  // blocks fopen(tmp,"wb")
+        const char *meta = "{\"logical_key\":\"retry\",\"id\":\"ident-a:retry\"}";
+        ident_sha(meta, strlen(meta), h);
+        ident_reset_notify();
+        ident_mod_meta("ident-a", "item", 29312, meta);
+        start(a_ids, 1);
+        printf("identity J1: notice=%s\n", g_notice_text);
+        CHECK(runtime_mods_loaded_count() == 1 && runtime_mods_failed_count() == 0);
+        CHECK(ident_notify_err("mapping save failed"));
+        CHECK(!ident_exists());
+        const char *owner = NULL;
+        CHECK(rm_host_content_meta_get("item", 29312, &owner) == NULL);  // meta not updated on binding failure
+        CHECK(runtime_mods_conflicts_count(RM_CONFLICT_IDENTITY) == 0);
+        save_report();
+        // The mapping itself is still loaded/available (empty): version 0 + digest of "[]", claim reported unkeyed.
+        CHECK(strstr(report_json, "\"identity\":{\"mapping_version\":0,\"digest\":\"" EMPTY_MAP_DIGEST "\",\"implemented\":true,\n\"entries\":[\n{\"owner\":\"ident-a\",\"kind\":\"item\",\"id\":29312,\"key\":null,\"status\":\"unkeyed\"}],\n\"conflicts\":[],\n\"unresolved\":[]}") != NULL);
+        stop();
+        {
+            char p[1400];
+            ident_path(p, sizeof p, "mapping.json.tmp");
+            test_rmdir_p(p);
+        }
+        ident_reset_notify();
+        start(a_ids, 1);
+        CHECK(runtime_mods_loaded_count() == 1 && ident_notify_ok());
+        snprintf(entry, sizeof entry,
+                 "{\"owner\":\"ident-a\",\"kind\":\"item\",\"key\":\"ident-a/item/retry\",\"id\":29312,"
+                 "\"legacy_ids\":[],\"aliases\":[\"ident-a:retry\"],\"status\":\"active\",\"content_hash\":\"%s\"}", h);
+        CHECK(ident_read(map, sizeof map) > 0 && strstr(map, "\"mapping_version\":1,") && strstr(map, entry) &&
+              ident_file_digest_matches(map) && json_valid(map));
+        stop();
+        ident_clean();
+    }
+    {
+        // J2: update path: version/hash/aliases rolled back on save failure; old file stays; retry persists version++.
+        char entries[1400], before[8192], map[8192], old_hash[40], new_hash[40];
+        ident_clean();
+        ident_sha("{}", 2, old_hash);
+        snprintf(entries, sizeof entries,
+                 "{\"owner\":\"ident-a\",\"kind\":\"item\",\"key\":\"ident-a/item/scale\",\"id\":29312,"
+                 "\"legacy_ids\":[],\"aliases\":[\"old\"],\"status\":\"active\",\"content_hash\":\"%s\"}", old_hash);
+        ident_write_mapping(entries, 5);
+        ident_read(before, sizeof before);
+        ident_mkdir(".identity/mapping.json.tmp");
+        const char *meta = "{\"logical_key\":\"scale\",\"id\":\"ident-a:new\"}";
+        ident_sha(meta, strlen(meta), new_hash);
+        ident_reset_notify();
+        ident_mod_meta("ident-a", "item", 29312, meta);
+        start(a_ids, 1);
+        printf("identity J2: notice=%s\n", g_notice_text);
+        CHECK(runtime_mods_loaded_count() == 1 && ident_notify_err("mapping save failed"));
+        CHECK(ident_read(map, sizeof map) > 0 && !strcmp(map, before));
+        const char *owner = NULL;
+        CHECK(rm_host_content_meta_get("item", 29312, &owner) == NULL);
+        save_report();
+        CHECK(strstr(report_json, "\"identity\":{\"mapping_version\":5,\"digest\":\"") != NULL);
+        CHECK(strstr(report_json, "\"aliases\":[\"old\"]") != NULL && strstr(report_json, old_hash) != NULL &&
+              strstr(report_json, new_hash) == NULL);
+        stop();
+        {
+            char p[1400];
+            ident_path(p, sizeof p, "mapping.json.tmp");
+            test_rmdir_p(p);
+        }
+        ident_reset_notify();
+        start(a_ids, 1);
+        CHECK(runtime_mods_loaded_count() == 1 && ident_notify_ok());
+        CHECK(ident_read(map, sizeof map) > 0 && strstr(map, "\"mapping_version\":6,") &&
+              strstr(map, "\"aliases\":[\"ident-a:new\"]") && strstr(map, new_hash) && ident_file_digest_matches(map) &&
+              json_valid(map));
+        save_report();
+        CHECK(strstr(report_json, "\"mapping_version\":6,") != NULL && strstr(report_json, new_hash) != NULL);
+        stop();
+        ident_clean();
+    }
+
+    CHECK(!ident_exists() && !ident_dir_exists());  // every keyed scenario cleaned up after itself
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     snprintf(g_mods, sizeof g_mods, "%s", argc > 1 ? argv[1] : "obj/runtime-mod-test/mods");
@@ -5806,6 +9622,7 @@ int main(int argc, char **argv) {
     void *fake_content = guest_map((uintptr_t)(GUEST_BASE + 0x1a80000ull), 0x20000);
     if (!fake_content) { perror("map fake content region"); return 2; }
     memset(fake_content, 0, 0x20000);
+    if (!guest_map((uintptr_t)(GUEST_BASE + 0x2320000ull), 0x10000)) { perror("map fake network global"); return 2; }
     void *fake_heap = guest_map((uintptr_t)(GUEST_BASE + 0x12000000ull), 0x20000);
     if (!fake_heap) { perror("map fake heap region"); return 2; }
     memset(fake_heap, 0, 0x20000);
@@ -5832,6 +9649,17 @@ int main(int argc, char **argv) {
                              "label.style = 伤害样式\nhelp.style = 紧凑或完整显示。\nchoice.compact = 紧凑\nchoice.full = 完整\n");
     mod("bonus-round", "", LUA_BONUS);
     mod("short-circuit", "", LUA_SHORT);
+    mod("stats-gate", "",
+        "local sibling = rm.hook('game.hit', rm.AROUND, -10, function(c) rm.call_next(c) end)\n"
+        "local n = 0\n"
+        "assert(rm.hook('game.hit', rm.AROUND, 150, function(c)\n"
+        "  n = n + 1\n"
+        "  if n == 1 then rm.hook_remove(sibling) end\n"
+        "  rm.call_skip(c, 41)\n"
+        "  if n == 3 then error('before next') end\n"
+        "  if n == 2 or n == 4 then rm.call_next(c) rm.call_next(c) end\n"
+        "  if n == 4 then error('after next') end\n"
+        "end))\n");
     mod("replace-a", "", LUA_REPLACE_A);
     mod("replace-b", "", LUA_REPLACE_B);
     mod("errors", "", LUA_ERRORS);
@@ -5857,6 +9685,52 @@ int main(int argc, char **argv) {
     mod("dep-cascade", "[dependencies]\ndep-old = >=1.0.0\n", LUA_DEP_LOG);
     mod("dep-after", "[load_order]\nafter = dep-lib\n", LUA_DEP_LOG);
     mod("dep-before", "[load_order]\nbefore = dep-lib\n", LUA_DEP_LOG);
+    // dependency tiers + [mod] provides aliases + advisory/cycle diagnostics (task-59)
+    mod("core", "version = 1.0.0\n", LUA_DEP_LOG);
+    mod("alias-prov-a", "version = 2.1.0\nprovides = core, corelib\n", LUA_DEP_LOG);
+    mod("alias-prov-b", "version = 2.1.5\nprovides = core\n", LUA_DEP_LOG);
+    mod("alias-prov-old", "version = 1.0.0\nprovides = core\n", LUA_DEP_LOG);
+    mod("alias-prov-dep", "provides = core\n[dependencies]\nalias-req = >=1.0.0\n", LUA_DEP_LOG);
+    mod("alias-prov-fail", "provides = faillib\n", "error('alias provider boom')\n");
+    mod("alias-req", "[dependencies]\ncore = >=2.0.0\n", LUA_DEP_LOG);
+    mod("alias-req2", "[dependencies]\ncorelib = >=2.0.0\n", LUA_DEP_LOG);
+    mod("alias-req-old", "[dependencies]\ncore = >=3.0.0\n", LUA_DEP_LOG);
+    mod("alias-req-fail", "[dependencies]\nfaillib = >=1.0.0\n", LUA_DEP_LOG);
+    mod("alias-req-ghost", "[dependencies]\nghostlib = >=1.0.0\n", LUA_DEP_LOG);
+    mod("alias-opt", "[optional_dependencies]\ncore = >=2.0.0\n", LUA_DEP_LOG);
+    mod("alias-conflict", "[conflicts]\ncore = >=2.0.0\n", LUA_DEP_LOG);
+    mod("alias-soft", "[soft_conflicts]\ncore = >=2.0.0\n", LUA_DEP_LOG);
+    mod("alias-rec", "[recommends]\ncorelib = >=2.0.0\n", LUA_DEP_LOG);
+    mod("alias-after", "[load_order]\nafter = core\n", LUA_DEP_LOG);
+    mod("alias-before", "[load_order]\nbefore = core\n", LUA_DEP_LOG);
+    mod("alias-cycle-a", "provides = cyc-a\n[load_order]\nafter = cyc-b\n", LUA_DEP_LOG);
+    mod("alias-cycle-b", "provides = cyc-b\n[load_order]\nafter = cyc-a\n", LUA_DEP_LOG);
+    mod("before-cycle-a", "[load_order]\nbefore = before-cycle-b, before-tail\n", LUA_DEP_LOG);
+    mod("before-cycle-b", "[load_order]\nbefore = before-cycle-a\n", LUA_DEP_LOG);
+    mod("before-tail", "", LUA_DEP_LOG);
+    mod("opt-cycle-a", "[optional_dependencies]\nopt-cycle-b = *\n", LUA_DEP_LOG);
+    mod("opt-cycle-b", "[optional_dependencies]\nopt-cycle-a = *\n", LUA_DEP_LOG);
+    mod("cyc-tail", "[load_order]\nafter = dep-cycle-a\n", LUA_DEP_LOG);
+    mod("rec-missing", "[recommends]\nnot-installed = >=1.0.0\n", LUA_DEP_LOG);
+    mod("rec-disabled", "[recommends]\ndep-lib = >=2.0.0\n", LUA_DEP_LOG);
+    mod("rec-mismatch", "[recommends]\ndep-lib = >=9.0.0\n", LUA_DEP_LOG);
+    mod("rec-ok", "[recommends]\ndep-lib = >=2.0.0\n", LUA_DEP_LOG);
+    mod("sug-missing", "[suggests]\nnot-installed = *\n", LUA_DEP_LOG);
+    mod("sug-mismatch", "[suggests]\ndep-lib = >=9.0.0\n", LUA_DEP_LOG);
+    mod("sug-ok", "[suggests]\ndep-lib = >=2.0.0\n", LUA_DEP_LOG);
+    mod("soft-conflict", "[soft_conflicts]\ndep-lib = >=2.0.0\n", LUA_DEP_LOG);
+    mod("soft-other", "version = 1.0.0\n", LUA_DEP_LOG);
+    mod("advisory-multi", "[recommends]\nnot-installed = *\n[suggests]\ndep-lib = >=9.0.0\n[soft_conflicts]\nsoft-other = >=1.0.0\n",
+        LUA_DEP_LOG);
+    // malformed tier/provides manifests (selected only by the tier test; disabled elsewhere)
+    mod("bad-provides-name", "provides = bad/alias\n", LUA_DEP_LOG);
+    mod("bad-provides-dup", "provides = dup, dup\n", LUA_DEP_LOG);
+    mod("bad-provides-own", "provides = bad-provides-own\n", LUA_DEP_LOG);
+    mod("bad-provides-empty", "provides =\n", LUA_DEP_LOG);
+    mod("bad-cross-dup", "[dependencies]\ndep-lib = *\n[recommends]\ndep-lib = *\n", LUA_DEP_LOG);
+    mod("bad-order-key", "[load_order]\nsideways = dep-lib\n", LUA_DEP_LOG);
+    mod("bad-rec-range", "[recommends]\ndep-lib = >=oops\n", LUA_DEP_LOG);
+    mod("bad-rec-id", "[recommends]\nbad/id = *\n", LUA_DEP_LOG);
     mod("meta-panel", "author = Alice\ndescription = Panel demo mod\nhomepage = https://example.invalid/meta\nlicense = MIT\n",
         "rm.setting_bool{ id='flag', label='Flag', default=true }\n"
         "rm.setting_choice{ id='mode', label='Mode', choices={'A','B'}, default='B' }\n"
@@ -5890,21 +9764,34 @@ int main(int argc, char **argv) {
     mod("registry-type", "", LUA_MHGU_WEAPON_TYPE);
     mod("ui-font-test", "", LUA_UI_FONT);
     mod("net-ldn-test", "", LUA_NET_LDN);
+    mod("quest-party", "",
+        "rm.event('host.frame', function()\n"
+        "  local p, err = rm.quest_party()\n"
+        "  assert(not err)\n"
+        "  if not p then rm.notify('party', 'offline') return end\n"
+        "  assert(p.local_seat == 2 and p.connected_mask == 15 and p.ready_mask == 15 and p.quest_id == 12345)\n"
+        "  assert(#p.members == 4 and p.members[3].member_id == 102 and p.members[3].weapon == 12)\n"
+        "  assert(p.members[1].area == 4 and p.members[3].actor ~= 0 and not p.members[4].alive)\n"
+        "  rm.notify('party', 'ok')\n"
+        "end)\n");
     mod("proxy-api-test", "", LUA_PROXY_API);
     mod("call-point-test", "", LUA_CALL_POINT);
+    mod("guest-raw-test", "", LUA_GUEST_RAW);
+    mod("frame-test", "", LUA_FRAME_HOOK);
     mod("shader-script-test", "", LUA_SHADER_SCRIPT);
     mod("registry-bad", "", LUA_MHGU_BAD);
     mod("registry-id-a", "", LUA_REG_ID_A);
     mod("registry-id-b", "", LUA_REG_ID_B);
     mod("registry-auto-a", "", LUA_REG_AUTO_A);
     mod("registry-auto-b", "", LUA_REG_AUTO_B);
+    mod("registry-range", "", LUA_REG_RANGE);
     mod("registry-audio-bad", "", LUA_REG_AUDIO_BAD);
     mod("registry-onhit", "", LUA_REG_ON_HIT);
     mod("registry-meta-reader", "", LUA_REG_META_READER);
     mod("registry-ondmg", "", LUA_REG_ON_DAMAGE);
     mod("forge-bridge", "", "");
     mod("forge-rows", "", "");
-    mod("forge-rollback", "", "assert(rm.forge_content('{}')); assert(not rm.register_content('{}')); error('rollback')");
+    mod("forge-rollback", "", "assert(rm.forge_content('{}')); error('rollback')");
     mod("forge-invalid", "", "assert(not rm.forge_content('x\\0y')); assert(not rm.forge_content(string.rep('x',1048577))); assert(not rm.forge_content(''))");
     put_file("forge-bridge/main.lua", "sdk/runtime-mod/examples/forge-bridge/main.lua");
     put_file("forge-rows/main.lua", "tests/forge_rows.lua");
@@ -5932,6 +9819,7 @@ int main(int argc, char **argv) {
     mod("registry-native-meta", "", LUA_REG_NATIVE_META);
     mod("wasm-weapon", "kind = wasm\nwasm = mod.wasm\n", "");
     mod("wasm-p4", "kind = wasm\nwasm = mod.wasm\n", "");  // created here so it loads even when the AOT test is skipped
+    mod("wasm-raw", "kind = wasm\nwasm = mod.wasm\n", "");
     mod("net-test", "", LUA_NET);
     mod("input-test", "", LUA_INPUT);
     mod("keybind-test", "", LUA_KEYBIND);
@@ -5969,6 +9857,9 @@ int main(int argc, char **argv) {
     put_file("registry-auto-b/lib/content.lua", "sdk/runtime-mod/lib/content.lua");
     put_file("registry-auto-b/lib/registry.lua", "sdk/runtime-mod/lib/registry.lua");
     put_file("registry-auto-b/lib/mhgu.lua", "sdk/runtime-mod/lib/mhgu.lua");
+    put_file("registry-range/lib/content.lua", "sdk/runtime-mod/lib/content.lua");
+    put_file("registry-range/lib/registry.lua", "sdk/runtime-mod/lib/registry.lua");
+    put_file("registry-range/lib/mhgu.lua", "sdk/runtime-mod/lib/mhgu.lua");
     put_file("registry-audio-bad/lib/content.lua", "sdk/runtime-mod/lib/content.lua");
     put_file("registry-audio-bad/lib/registry.lua", "sdk/runtime-mod/lib/registry.lua");
     put_file("registry-audio-bad/lib/mhgu.lua", "sdk/runtime-mod/lib/mhgu.lua");
@@ -6057,16 +9948,28 @@ int main(int argc, char **argv) {
     test_drop_in_and_stale();
     test_trust_full_lua();
     test_f1_events();
+    test_style_routing();
     test_hook_chain();
     test_hook_write_merge();
     test_hook_write_groups();
     test_guest_alloc_exec();
     test_guest_arena_stats();
     test_short_replace_errors();
+    test_compat_report();
+    test_hook_stats();
     test_init_failures();
     test_dependencies();
+    test_dependency_tiers();
     test_mod_panel();
     test_native_views();
+    test_v18_capabilities_env();
+    test_v18_lifecycle_native();
+    test_v18_lifecycle_lua();
+    test_v18_readiness_content_lua();
+    test_v18_rollback();
+    test_v18_manifest_capabilities();
+    test_compat_report_schema2();
+    test_compat_report_handshake();
     test_native_scene();
     test_native_origin();
     test_native();
@@ -6087,17 +9990,23 @@ int main(int argc, char **argv) {
     test_ui_font_api();
     test_render_api();
     test_net_ldn_api();
+    if (wasm_tests_enabled()) test_wasm_net_ldn();
     test_proxy_api();
     test_call_point_api();
+    test_guest_call_raw();
+    test_hook_frame_ext();
     test_startup_aspect();
     test_touch_button_api();
     test_shader_script_api();
     test_mhgu_content_ids();
+    test_mhgu_range_limits();
+    test_u28a_catalog_content32();
     test_mhgu_audio_pack();
     test_mhgu_on_hit();
     test_mhgu_content_meta();
     test_mhgu_on_damage_settle();
     test_content_batch();
+    test_content_batches_dynamic();
     test_style_modules();
 #ifdef RM_USE_WAMR
     CHECK(rm_wasm_available());
@@ -6127,10 +10036,13 @@ int main(int argc, char **argv) {
     test_limits();
 #if defined(__linux__) || defined(_WIN32)
     test_memory_patches();
+    test_quest_party();
     if (wasm_tests_enabled()) {
         test_wasm();
         test_wasm_aot();
     test_wasm_p4();
+    test_wasm_raw();
+    test_wasm_v18();
     {
         printf("\n== P4 C content library (WASM): register/lookup/clone/patch/equip/unequip ==\n");
         setup_fake_player();
@@ -6172,6 +10084,7 @@ int main(int argc, char **argv) {
     test_data_api();
     test_p4_ui_assets();
     test_manifest_and_optin();
+    test_identity_mapping();
 
     printf("\n[runtime-mod-test] %d checks, %d failures\n", checks, fails);
     printf(fails ? "[runtime-mod-test] FAILED\n" : "[runtime-mod-test] OK\n");

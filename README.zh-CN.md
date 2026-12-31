@@ -32,7 +32,7 @@
 
 # MHGUXX-Relink
 
-**怪物猎人**（Nintendo Switch）的原生重编译运行时。目前运行 **Monster Hunter Generations Ultimate**（Switch，1.4.0 版）；名字里的 **XX** 是因为后续计划扩展运行时，让它也能运行 Switch 的 **Monster Hunter XX**。MHXX 支持尚未加入，属于后续计划。
+**怪物猎人**（Nintendo Switch）的原生重编译运行时。同一个 **MHGUXX-Relink** 入口运行 **Monster Hunter Generations Ultimate**（Switch，1.4.0 版）和 **Monster Hunter XX**（Switch，1.5.1 版）：桌面程序和 Android 应用启动时选择游戏，再进入对应运行时。MHXX 运行时作为 `mhxx/` 引入自 [MHXXRecomp](https://github.com/SDK1175/MHXXRecomp)；两款游戏各自需要自己的游戏文件和生成代码。详见 [docs/SHARED-LAUNCHER.md](docs/SHARED-LAUNCHER.md)。鸿蒙目前仍只运行 MHGU。
 
 游戏原本的 32 位 ARM 代码被静态重编译为 C 代码并运行在宿主运行时之上。Switch 的系统服务和 NVN 图形 API 在 Windows、Linux、Android 和鸿蒙手机上重新实现，渲染使用 Vulkan。**鸿蒙 PC（2in1 / x86_64）已支持**：通过 `PLATFORM=ohos-x86_64` 构建（`ohos/ohos-x86_64.mk`），支持键盘/鼠标与窗口化 2in1；见 [HarmonyOS](#harmonyos)。
 
@@ -48,15 +48,20 @@
 | --- | --- |
 | **画面** | 分辨率、渲染分辨率（超采样）、MSAA、FXAA、FSR 3.1 超分辨率、HDR 输出、垂直同步、更远的绘制距离 |
 | **屏幕** | 支持任意宽屏宽高比（16:10、16:9 或更宽），并为超宽屏提供 HUD 调整选项 |
+| **启动器工具** | 同一入口还提供 `--install-mod <zip>`、`--clean-cache`、`--report`、`--check-pc`；存档备份和云存档在设置菜单中。详情见 [docs/GAME-INSTALL.md](docs/GAME-INSTALL.md) |
+| **游戏文件安装** | 同一个 `mhguxx-relink` 入口可直接安装你自己的游戏 NSP/XCI、1.4.0 更新 NSP 和 `prod.keys` 到 `data/`（`--install-game`、`--install-update`、`--install-keys`，可选 `--install-patch`）。不需要额外的启动器；详情见 [docs/GAME-INSTALL.md](docs/GAME-INSTALL.md) |
+| **高清纹理** | 导出游戏纹理（`[Graphics] TextureDump`）并加载放大后的 PNG 纹理包（`[Graphics] TexturePack`，Auto / Off / Gear / All）。`make texextract` 和 `tools/texpack/upscale.py` 用于制作纹理包；详情见 [docs/HIGH-RES-TEXTURES.md](docs/HIGH-RES-TEXTURES.md) |
 | **主播模式** | 实时输入显示（键盘+鼠标或手柄，按最后使用的设备自动切换或固定；高亮按下的按键/按钮/扳机/摇杆方向/摇杆位置，背键等额外按键列名；鼠标方向盘+可关轨迹；最近 8 次输入历史 + APM/总按键 KEYS/最佳连击 COMBO，KEYS/COMBO 跨运行保存并可重置；手柄与键盘各自可设四角位置、小/中/大和不透明度，紧凑键盘；Dark/Blue/Gold/Hunter/Bright/Custom 主题，Custom 可自定背景/强调/高亮三色；直播隐私遮罩：菜单内好友码/房间码/存档路径以及云存档面板账号、密码、状态路径打码），适合直播与录屏；F1 → 显示 → 主播模式。见 [docs/STREAMER-MODE.md](docs/STREAMER-MODE.md) |
 | **帧率** | 帧率可设在 30 到 240 fps 之间，并修复了 GU 在模拟器上高帧率运行时通常会出现的 bug |
-| **操作** | 几乎支持所有手柄（SDL），同时原生支持键盘鼠标。 |
-| **触控操作（Android / 鸿蒙手机）** | 屏幕虚拟摇杆（右摇杆和十字键默认隐藏在切换按钮后）、拖动视角、面板与肩键、六个可选组合按键（可加绑手柄按键/背键或键盘按键触发，不开启触控也能按）和快捷按钮；32 套图标（每套 113 个图标），图标会随武器、完整的拔刀/收刀状态、狩猎风格和猎猫变化；支持点按狩技、滑动/点击道具栏、怪物锁定（点按/长按目标图标、R3、挂锁按钮），并带有本地化的布局编辑器；Android 上连接手柄时自动隐藏触屏、断开自动恢复（`[Touch] HideWithController`，默认开，可关）。详情见 [docs/TOUCH-CONTROLS.md](docs/TOUCH-CONTROLS.md) |
+| **操作** | 几乎支持所有手柄（SDL），同时原生支持键盘鼠标。带动作传感器的手柄会把陀螺仪和加速度计作为游戏的六轴传感器提供给模组（`[Controls] Gyro`）。 |
+| **按键提示** | 游戏内按键提示（提示、HUD、道具栏、大厅）可显示为 Xbox / PlayStation / Switch 或键盘鼠标，并跟随按键绑定（`[Controls] GameButtons`）。 |
+| **触控操作（Android / 鸿蒙手机）** | 屏幕虚拟摇杆（右摇杆和十字键默认隐藏在切换按钮后）、直接转动狩猎视角的拖动相机（带触控相机速度设置 `[Touch] CameraSpeed`）、支持逐键切换/按住模式（点一次保持、再点一次松开）的面板与肩键、六个可选组合按键（可加绑手柄按键/背键或键盘按键触发，不开启触控也能按）和快捷按钮；32 套图标（每套 113 个图标），图标会随武器、完整的拔刀/收刀状态、狩猎风格和猎猫变化；支持点按狩技、滑动/点击道具栏、怪物锁定（点按/长按目标图标、R3、挂锁按钮），并带有本地化的布局编辑器；Android 上连接手柄时自动隐藏触屏、断开自动恢复（`[Touch] HideWithController`，默认开，可关）。详情见 [docs/TOUCH-CONTROLS.md](docs/TOUCH-CONTROLS.md) |
 | **云存档（Windows / Linux / Android / 鸿蒙手机）** | **MHGU CLOUD**：使用坚果云（JianguoYun / Nutstore）WebDAV 备份、上传、下载和恢复存档，保留本地 ZIP 归档，并支持 MHGU 与 3DS MHXX 存档双向转换。Windows/Linux 在设置菜单内打开面板，Android 和鸿蒙手机使用全屏页面；Android 和鸿蒙上游戏存档完成时会提示立即上传一份新的云端备份，下载的存档会暂存并在下次启动时安全应用（云存档改进与自动上传提示移植自 XTH）。详情见 [cloud/README.md](cloud/README.md) |
 | **多人游戏** | 通过「本地联机」（Local Wireless）功能进行在线游戏。预置了一台在线服务器，你也可以自己架设服务器，或者转发 39500 端口直接与好友连接。 |
+| **语音聊天** | 按键说话/常开语音，带降噪（RNNoise）、按玩家调节音量和说话者猎人名字显示；链接了 Opus 的构建可用（Windows 和 Linux；没有 Opus 的构建不可用）。 |
 | **联邦服务器** | 大厅服务器包含原版 Go 实现，以及 Go、Python、Rust 三种 **MHGF v3** 联邦实现：通过 TLS 控制面、签名服务器广告、对等发现和直连/打洞/中继，把不同服务器上的集会所连接起来。见 [server/README.md](server/README.md)、[docs/FEDERATION.md](docs/FEDERATION.md) |
 | **多人游戏选项** | 小型怪物在玩家之间同步，怪物体力可按玩家人数缩放，村任务可在多人集会所中进行，紧急任务与二名（Deviant）任务的完成记录对所有人计入。**中途加入（Mid-join）**（移植自 XTH）：已经同处一个房间的玩家可以在「网络」设置页面加入正在进行中的任务（见 [docs/MIDJOIN.md](docs/MIDJOIN.md)） |
-| **便利性改进** | 可按 A 快进无法跳过的过场动画，游戏内的 PC 设置菜单（F1 或 `Plus`+`Minus`），Discord 状态显示（Rich Presence） |
+| **便利性改进** | 可按 A 快进无法跳过的过场动画，游戏内的 PC 设置菜单（F1 或 `Plus`+`Minus`），Discord 状态显示（Rich Presence），其他窗口获得焦点时自动降低帧率（`[Performance] BackgroundFPS`），以及 GitHub 上有新版本时的游戏内提示（`[Application] UpdateNotice`） |
 | **延迟补偿** | 网络修复和改进的联机代码，与新世代的怪物猎人作品类似。 |
 | **自定义驱动（Android）** | 设置菜单的 Android 标签页可以用你提供的 Vulkan 驱动运行游戏（例如 Mesa Turnip 构建）：`drivers/` 文件夹、导入 `.zip`、未选择时使用系统驱动。详情见 [docs/CUSTOM-DRIVERS.md](docs/CUSTOM-DRIVERS.md) |
 | **模组** | [Forge 插件](#模组)与 [Runtime Mods](#runtime-modsrm-apilua--wasm--原生模组)（Lua、Native、WASM）可以共存。Relink 内置注册后端支持自定义武器、风格、狩技、怪物、任务和地图。 |
@@ -64,9 +69,11 @@
 
 **如需 AMD FSR 4 支持，请使用这个模块：https://github.com/Huss3A/mhguxx-relink-fsr4-module**
 
+与仓库内 MHXX 运行时的功能对齐情况以及后续移植评估：[docs/XX-PORT-PARITY.md](docs/XX-PORT-PARITY.md)。
+
 ## 系统要求
 
-- 操作系统：64 位 Windows 10/11，或 glibc 2.39 及以上的 64 位 Linux。以下 Linux 发行版已知可以运行（需要 Vulkan 支持）：
+- 操作系统：64 位 Windows 7 或更高版本，或 glibc 2.39 及以上的 64 位 Linux。以下 Linux 发行版已知可以运行（需要 Vulkan 支持）：
     - Ubuntu 24.04
     - Linux Mint 22
     - Debian 13
@@ -225,10 +232,10 @@ Escape、Insert、F1 以及 F7 到 F12 被重编译层保留，无法绑定。
 - `[Display]`：`Mode`（Borderless / Fullscreen / Windowed），`Resolution`，`RenderResolution`（3D 渲染分辨率），`AspectRatio`（Auto 跟随窗口：16:10 及更宽的比例会填满窗口，更窄的则显示为带黑边的 16:10），`FOV`（1.0 = 游戏原始值），`UIAnchor`（Center 在超宽屏上把 HUD 保持在中间的 16:9 区域内，Edges 则把它铺到两侧），`StreamerMode`（`Off` / `Auto` / `Controller` / `Keyboard`：实时输入显示，默认 `Off`）、`StreamerPosition`（`BottomLeft` / `BottomRight` / `TopLeft` / `TopRight`）、`StreamerSize`（`Small` / `Medium` / `Large`）、`StreamerCompactKeyboard`、`StreamerHistory`（最近输入 + APM；见 [docs/STREAMER-MODE.md](docs/STREAMER-MODE.md)）。窗口会以上次关闭游戏时的位置和大小（直到更改 `Resolution`）在同一台显示器上打开（全屏也是如此），并保持用 F11 / Alt+Enter 切换后的窗口或全屏状态（直到更改 `Mode`），位置保存在 `mhguxx-relink.ini` 旁边的 `window.txt` 中（Wayland 除外，那里程序无法自行放置窗口）
 - `[Anti-aliasing]`：`MSAA`（Off / 2x / 4x / 8x），`FXAA`（On / Off），`FXAAMode`（Original / 3_11：用 FXAA 3.11 代替 GU 自带的 FXAA，纹理更锐利；默认 Original）
 - `[Upscaler]`：`FSR`（Off / On，默认 Off），`Method`（FSR3 / SGSR2，默认 FSR3），`FSRQuality`（NativeAA / Quality / Balanced / Performance / UltraPerformance），`Sharpness`。FSR 开启时会取代 MSAA 和 FXAA。SGSR 2 是高通（Qualcomm）面向 Adreno GPU 的移动端超分辨率方案。详情：`docs/FSR-PORT.md`、`docs/SGSR2-PORT.md`
-- `[Graphics]`：`DrawDistance`（村庄和集会所中的人物在多远距离内仍会被绘制：1 = 游戏原始值，2 = 两倍距离，0.5 = 一半，0 = 无限制；最大 10）
+- `[Graphics]`：`DrawDistance`（村庄和集会所中的人物在多远距离内仍会被绘制：1 = 游戏原始值，2 = 两倍距离，0.5 = 一半，0 = 无限制；最大 10），`TextureDump`（把游戏纹理导出到 `textures/dump/`），`TexturePack`（Auto / Off / Gear / All：从 `textures/load/` 加载放大后的图片；见 [docs/HIGH-RES-TEXTURES.md](docs/HIGH-RES-TEXTURES.md)）
 - `[HDR]`：`HDR`（Off / On，默认 Off：在 HDR 显示器上输出原生 HDR10 或 scRGB，移植自本游戏的 RenoDX HDR 模组；请先在系统的显示设置中开启 HDR），`PeakBrightness`、`GameBrightness`、`UIBrightness`（尼特），`ToneMapper`（Vanilla / None / RenoDRT），`GammaCorrection`（Off / 2.2 / BT.1886），`Exposure`、`Highlights`、`Shadows`、`Contrast`、`Saturation`、`HighlightSaturation`、`Flare`、`Bloom`、`UnclampedScene`，`HDRFormat`（仅限 ini）。请在关闭 FSR 时使用。详情：[docs/HDR.md](docs/HDR.md)
-- `[Performance]`：`FPS`（30 到 240），`VSync`（Off / On / Smooth。On 即设置菜单中的“低延迟”：没有撕裂，延迟也低，但帧率等于显示器刷新率时有时会卡顿。Smooth 即“流畅”：每一帧都按顺序显示，在该帧率下画面最稳定，但延迟多一帧。帧率高于显示器刷新率时请关闭 VSync），`ShaderPrewarm`（On / Off：启动时在后台转换游戏的全部着色器，这样首次出现时显示为黑色的东西会更少；首次启动时这需要约 20 秒，在 Logo 画面期间进行，缓存文件夹需要约 340 MB）。exe 旁边的 `pipelines.list` 列出了常见区域所用的着色器组合；开启预热后，它们也会在后台准备好，因此首次进入这些区域时不会再短暂出现黑色表面。该列表只在 MSAA 为 Off 时录制；其余部分仍会在首次需要时准备。录制更多组合：[docs/PIPELINE_LIST.md](docs/PIPELINE_LIST.md)。`LoadingIndicator`（On / Off：游戏启动并准备着色器期间，右下角显示的“Loading”框；仅限 ini，设置菜单中没有）
-- `[Controls]`：`FaceButtons`（Position / Label），`MenuConfirm`（设置菜单的确认键），`BackgroundInput`（On / Off：游戏窗口位于后台时手柄仍然有效，例如前面开着 wiki 的时候；默认 On），`ComboInputWindow`（Lenient / Strict：对于像狩猎笛 X+A 这样的输入，游戏等待第二个按键的时长；默认的 Lenient 在任何帧率下都与 30 fps 时一样长，Strict 为固定帧数，帧率越高越短）
+- `[Performance]`：`FPS`（30 到 240），`BackgroundFPS`（0 到 240，默认 30：其他窗口获得焦点时的帧率上限，把显卡留给那个窗口；0 = 与 `FPS` 相同），`VSync`（Off / On / Smooth。On 即设置菜单中的“低延迟”：没有撕裂，延迟也低，但帧率等于显示器刷新率时有时会卡顿。Smooth 即“流畅”：每一帧都按顺序显示，在该帧率下画面最稳定，但延迟多一帧。帧率高于显示器刷新率时请关闭 VSync），`ShaderPrewarm`（On / Off：启动时在后台转换游戏的全部着色器，这样首次出现时显示为黑色的东西会更少；首次启动时这需要约 20 秒，在 Logo 画面期间进行，缓存文件夹需要约 340 MB）。exe 旁边的 `pipelines.list` 列出了常见区域所用的着色器组合；开启预热后，它们也会在后台准备好，因此首次进入这些区域时不会再短暂出现黑色表面。该列表只在 MSAA 为 Off 时录制；其余部分仍会在首次需要时准备。录制更多组合：[docs/PIPELINE_LIST.md](docs/PIPELINE_LIST.md)。`LoadingIndicator`（On / Off：游戏启动并准备着色器期间，右下角显示的“Loading”框；仅限 ini，设置菜单中没有）
+- `[Controls]`：`FaceButtons`（Position / Label），`MenuConfirm`（设置菜单的确认键），`BackgroundInput`（On / Off：游戏窗口位于后台时手柄仍然有效，例如前面开着 wiki 的时候；默认 On），`Gyro`（On / Off：将手柄的动作传感器作为游戏的六轴传感器，供模组使用；默认 On），`GameButtons`（Auto / Switch / Xbox / PlayStation / Keyboard：游戏自身提示中显示的手柄按键图标；Keyboard 使用键盘鼠标提示），`ComboInputWindow`（Lenient / Strict：对于像狩猎笛 X+A 这样的输入，游戏等待第二个按键的时长；默认的 Lenient 在任何帧率下都与 30 fps 时一样长，Strict 为固定帧数，帧率越高越短）
 - `[Mouse]`：`MouseSensitivity`（1 = 默认，0.1 到 10）
 - `[Multiplayer]`：`Port`，`Join`（局域网之外的主机地址），`Server`（用于互联网集会所的大厅服务器：留空 = 默认服务器 `hub.mekcck.online`，`Off` = 不使用，或 `host[:port]`），`Key`（匹配密钥：只有密钥相同的玩家才能看到彼此的集会所；留空 = 公开），`SyncSmallMonsters`，`ShareUrgentCredit`（默认 On：别人发布的紧急任务，只要你自己也已解锁，完成后对你同样计入），`ShareDeviantCredit`（默认 On：二名特殊许可任务同样如此，下一等级也会为你解锁），`AcceptModdedDamage`（默认 Off：即使本地没有对方的武器、风格、招式或伤害数据，也采用对方的命中报告，用于不同 mod 玩家同房；这会信任对方客户端，只建议在可信朋友间使用，并且请关闭 `AutokickCheaters`）
 - `[Monster HP]`：集会所任务中 1 到 4 名猎人时怪物体力和部位耐久（硬直、破坏、切断）的倍率，以及针对单个任务的例外设置（默认：全部为 1，即原版游戏）。F1 菜单的「重新平衡」（Rebalanced）按钮会将其设为 0.74、1、1.26、1.48：即《怪物猎人 崛起》中 1、1.35、1.7、2 的倍率，并以游戏自身的体力作为 2 名猎人时的数值。在大厅中，使用创建该大厅的玩家所设的值
@@ -237,7 +244,8 @@ Escape、Insert、F1 以及 F7 到 F12 被重编译层保留，无法绑定。
 - `[Discord]`：`RichPresence`（默认 On：你的 Discord 个人资料会显示你所在的位置、正在狩猎的怪物和地图，以及你的集会所或任务中有几个人；Discord 必须在同一台电脑上运行），`ShowHunter`（默认 On：同时显示你的猎人名称、HR 和武器种类）
 - `[Bonus Content]`：`BonusContent`（默认 On），见下文
 - `[Audio]`：`Volume`（0 到 100：整个游戏的音量），`MuteInBackground`（On / Off，默认 Off：游戏窗口位于后台时不发声），`Output`（Stereo，默认 / 5.1：游戏本身以 5.1 混音，与 Switch 的环绕声输出相同；5.1 在环绕声系统上播放，Stereo 则合并为两个声道；按「保存」后生效），`Device`（Default，默认：系统的默认设备，游戏运行中更改也会跟随 / 设置菜单中列出的设备名称：始终使用该设备，断开期间没有声音；按「保存」后生效）
-- `[Application]`：`ConfirmExit`（关闭窗口前先询问），以及设置菜单的 `Language`（English / Spanish / 中文，即简体中文 / 한국어，即韩语 / 日本語，即日语 / Français，即法语 / Deutsch，即德语 / Русский，即俄语；新玩家会使用系统语言（如果是其中之一），否则为英语，已保存的 Language 始终保持不变。界面字体已内置在程序旁：主字体 `JetBrainsMapleMono-Regular.ttf`（拉丁、中文/日文、西里尔、Nerd 图标与符号），韩文/缺字回退 `mhguxx-relink-cjk.otf`（Noto Sans CJK 子集），单色 emoji 由 `NotoEmoji-Regular.ttf` 提供（不支持彩色 emoji）；内置字体缺失时才回退系统字体（Android：Noto Sans CJK）；Forge 模组可以以 romfs `nativeNX/forge/fonts/MHGU-CJK.ttf` 自带字体，Runtime Mod 可用 `rm.ui_font*` 为自绘 UI 加载自带或内置字体），`ButtonIcons`（Xbox / Switch / PlayStation），`Theme`（Hunter，默认 / Gold / Blue：设置菜单的配色）和 `MenuScale`（50 到 200 百分比），以及 `Updates`（Ask / Auto / Off：`mhguxx-relink-updater` 的行为，见“保持最新”）。使用鼠标时，拖动设置菜单顶部（标签页）可移动它，拖动右下角的手柄可调整大小；「菜单选项」>「固定菜单」（Menu Options > Attach menu）可把它放回原位。
+- `[Voice]`：`VoiceChat`（Off / Always / PushToTalk），`TalkKey`（SDL 按键名，默认 V），`TalkButton`（手柄按键，默认 None），`MicVolume`（0 到 100），`NoiseSuppression`（RNNoise，默认 On），`VoiceVolume`（0 到 100）。语音聊天需要构建时链接了 Opus；没有 Opus 时麦克风保持关闭。
+- `[Application]`：`ConfirmExit`（关闭窗口前先询问），以及设置菜单的 `Language`（English / Spanish / 中文，即简体中文 / 한국어，即韩语 / 日本語，即日语 / Français，即法语 / Deutsch，即德语 / Русский，即俄语；新玩家会使用系统语言（如果是其中之一），否则为英语，已保存的 Language 始终保持不变。界面字体已内置在程序旁：主字体 `JetBrainsMapleMono-Regular.ttf`（拉丁、中文/日文、西里尔、Nerd 图标与符号），完整的 CJK 回退字体 `mhguxx-relink-cjk.otf`（Noto Sans CJK SC），单色 emoji 由 `NotoEmoji-Regular.ttf` 提供（不支持彩色 emoji）；内置字体缺失时才回退系统字体（Android：Noto Sans CJK）；Forge 模组可以以 romfs `nativeNX/forge/fonts/MHGU-CJK.ttf` 自带字体，Runtime Mod 可用 `rm.ui_font*` 为自绘 UI 加载自带或内置字体），`ButtonIcons`（Xbox / Switch / PlayStation），`Theme`（Hunter，默认 / Gold / Blue：设置菜单的配色）和 `MenuScale`（50 到 200 百分比），以及 `Updates`（Ask / Auto / Off：`mhguxx-relink-updater` 的行为，见“保持最新”）和 `UpdateNotice`（GitHub 上有新版本时在游戏内提示，默认 On）。使用鼠标时，拖动设置菜单顶部（标签页）可移动它，拖动右下角的手柄可调整大小；「菜单选项」>「固定菜单」（Menu Options > Attach menu）可把它放回原位。
 
 </details>
 
@@ -248,6 +256,16 @@ Escape、Insert、F1 以及 F7 到 F12 被重编译层保留，无法绑定。
 游戏还预置了我自己的 LDN 服务器（用来自行架设服务器的软件也包含在本仓库中）。默认情况下，通过游戏内的「本地联机」（Local Wireless）选项，你就能看到其他在线玩家和集会所。
 
 如果你只想和好友或固定队伍一起玩，请在 F1 菜单中设置匹配密钥。设置了匹配密钥的玩家只能看到密钥相同的人。
+
+### 房间类型（Mod 房 / 无 Mod 房）
+
+创建大厅前，在 F1 →「网络」→「房间类型」中选择（也可在 `mhguxx-relink.ini` 的 `[Multiplayer]` 下设置 `RoomType = Auto | NoMods | Modded`）：
+
+- **自动**（默认）：本游戏加载了 Forge 模组、启用的金手指或运行时模组时，标为 **Mod 房**；否则标为 **无 Mod / 仅辅助**。
+- **无 Mod / 仅辅助**：你的模组只辅助自己（界面、显示信息、快捷操作等），不改变其他猎人的玩法时选它。
+- **Mod 房**：使用了会改变玩法、或需要其他玩家也安装对应内容的模组时选它。
+
+房间类型在大厅创建时固定，并随大厅公告数据广播：旧版大厅服务器会原样转发，其他新客户端据此识别。F1 →「网络」→「上次搜索到的房间」会按游戏收到的顺序列出上次搜索到的大厅、房主和标记类型；在游戏内选择大厅时也会弹出类型提示。**两种房间都不会被拦截：无 Mod 玩家可以自由选择进入 Mod 房或非 Mod 房**，只是 Mod 房里的自定义内容在没有对应模组的客户端上可能不会显示。房间类型是房主的声明（与 Mod 列表一样），不能替代反作弊；`AutokickCheaters` 和 `AcceptModdedDamage` 仍按各自设置工作。
 
 如果你想自己架设 LDN 服务器，请参阅 [server/original/README.md](server/original/README.md)。如果无法连接大厅服务器，屏幕顶部会出现提示。我会尽量让 LDN 服务器 24/7 在线。
 
@@ -268,6 +286,7 @@ Escape、Insert、F1 以及 F7 到 F12 被重编译层保留，无法绑定。
 - **好友请求**（Friend requests，默认开启）：你拒绝的请求会一直保持拒绝，直到重启游戏，除非你自己添加该玩家。关闭此选项后，你将完全收不到请求；你的好友代码也不会在集会所中共享，但你仍然可以通过代码添加其他人。
 - **移除好友（Remove friends）**：你移除的好友会保留在一个已移除列表中（位于 `friends.txt` 中），因此除非你再次自己添加对方，对方的请求不会回来；对方的游戏也会把你从它的好友列表中移除（需要较新的大厅服务器）。
 - **Discord**：开启 Rich Presence 后，当你在还有空位的集会所中时，Discord 上的好友可以在你的个人资料上使用「加入」（Join）加入你。
+- **最近遇到的玩家**：存档文件夹中的 `recent-players.txt` 会记录你在集会所遇到的猎人：时间、好友代码和名字，最新的在末尾。方便在对方离开（或游戏崩溃）后再次找到他们。使用模拟器的玩家，以及关闭了 **好友请求**（Friend requests）的玩家不会被记录。不要公开这个文件：它包含其他人的好友代码。
 - 你的好友代码和好友列表保存在存档文件夹中（`friends-id.bin`、`friends.txt`），而不是 `mhguxx-relink.ini`，因此分享设置永远不会分享它们。迁移存档时请保留 `friends-id.bin`，以保留你的好友代码。
 
 ### 与模拟器跨平台联机（实验性）
@@ -448,10 +467,11 @@ assert(rm.register_content([[
      mingw-w64-ucrt-x86_64-clang mingw-w64-ucrt-x86_64-lld mingw-w64-ucrt-x86_64-pkgconf \
      mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-libusb mingw-w64-ucrt-x86_64-shaderc \
      mingw-w64-ucrt-x86_64-nasm mingw-w64-ucrt-x86_64-vulkan-headers mingw-w64-ucrt-x86_64-vulkan-loader \
-     mingw-w64-ucrt-x86_64-vulkan-memory-allocator
+     mingw-w64-ucrt-x86_64-vulkan-memory-allocator \
+     mingw-w64-ucrt-x86_64-opus
    ```
 
-   不需要安装 FFmpeg（用于游戏中的影片）：首次构建时会下载它的源码，只把影片所需的一小部分编译进可执行文件（见下文“FFmpeg”）。SDL3 也不需要安装：首次构建会下载 SDL 的发布版，并编译带 libusb 的 `SDL3.dll`；MSYS2 的 SDL3 软件包缺少 libusb，而 Switch 2 手柄需要它（`SDL3=system` 则改用 MSYS2 的软件包）。
+   不需要安装 FFmpeg（用于游戏中的影片）：首次构建时会下载它的源码，只把影片所需的一小部分编译进可执行文件（见下文“FFmpeg”）。SDL3 也不需要安装：首次构建会下载 SDL 的发布版，并编译带 libusb 的 `SDL3.dll`；MSYS2 的 SDL3 软件包缺少 libusb，而 Switch 2 手柄需要它（`SDL3=system` 则改用 MSYS2 的软件包）。Opus（语音聊天）是可选的：安装后构建会链接它并启用语音聊天；未安装时语音聊天关闭。
 
 3. 安装 Windows 版 [Python](https://www.python.org/) 3.10 或更高版本。然后在仓库文件夹中打开命令提示符，创建工具所用的虚拟环境（`tools\venv` 存在时 Makefile 会使用它）：
 
@@ -547,7 +567,7 @@ cd build && ./mhguxx-relink
 ```bash
 pacman -Syu --needed make git clang lld python cmake vulkan-headers vulkan-icd-loader nasm vulkan-swrast \
     libx11 libxcursor libxext libxfixes libxi libxrandr libxss libxtst wayland wayland-protocols libxkbcommon \
-    libdecor pipewire libpulse alsa-lib systemd-libs dbus libusb rust
+    libdecor pipewire libpulse alsa-lib systemd-libs dbus libusb rust opus
 mkdir -p /usr/local/include/vma && cp /mnt/c/msys64/ucrt64/include/vma/vk_mem_alloc.h /usr/local/include/vma/
 make -j16 B=build-linux O=obj-linux     # in the repository, under /mnt/c/...
 ```

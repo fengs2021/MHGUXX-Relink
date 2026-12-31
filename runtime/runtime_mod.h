@@ -2,6 +2,8 @@
 #ifndef MHGU_RUNTIME_MOD_H
 #define MHGU_RUNTIME_MOD_H
 
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -12,6 +14,7 @@ struct Cpu;
 
 // RMS1 frame and foreground drawing callbacks run on the game thread.
 typedef uint32_t (*GuStyleDraw)(unsigned op, const void *data, unsigned count, uint32_t value, float width);
+uint32_t gu_actor_style(struct Cpu *cpu, uint32_t actor);
 int gu_styles_have_hud(void);
 void gu_styles_update(void *cpu, float dt);
 void gu_styles_draw(void *cpu, GuStyleDraw draw, float w, float h);
@@ -76,6 +79,7 @@ enum {
     RM_CONFLICT_PATCH_BYTES = 4,  // two patches change the same byte to different non-original values (three-way merge; first writer kept)
     RM_CONFLICT_HOOK_WRITE = 5,  // two mods wrote the same call arg/result; the later write did not read the earlier one (last write wins)
     RM_CONFLICT_CONTENT_CLAIM = 6,  // a mod tried to claim a content id already claimed by another mod (the first claim wins)
+    RM_CONFLICT_IDENTITY = 7,  // B1.2b logical-key conflict in content_meta binding (same id<->key mismatch); mapping unchanged
 };
 
 void fnhook_rm_update(uint32_t addr);  // in dispatch.c: recompute the g_fnhook bit after RM hooks change
@@ -86,13 +90,28 @@ void runtime_mods_scan(int auto_enable);
 float runtime_mods_startup_aspect(void);  // [mod] startup_aspect of enabled mods, before config_load (0: none)
 int runtime_mods_romfs_layers(const char **out, int max);
 void runtime_mods_init(const char *port_version);
-// Per-mod JSON budget across all startup batches. Each send borrows one batch.
+// One startup JSON batch is submitted to the GU adapter through its fixed scratch
+// buffer (runtime/gu_content.c), so this is a per-batch transport limit, not a
+// per-mod total. A mod may queue as many batches as memory allows.
 #define RM_CONTENT_BATCH_MAX (1u << 20)
 int runtime_mods_content_pending(void);
 // A launcher can require an accepted monster batch before auto-departure.
 int runtime_mods_monster_ready(const char *id);
 void runtime_mods_content_drain(struct Cpu *cpu, uint32_t (*send)(struct Cpu *, const char *, uint32_t));
 void runtime_mods_shutdown(void);
+
+// ---- v18 capability / lifecycle / readiness helpers (shared by native, Lua and WASM bindings) ----
+// Query a capability ID (RM_CAP_*): 0 answered (out_supported 0/1, out_version, out_flags), -1 invalid.
+int rm_host_capability_query(uint32_t capability_id, uint32_t *out_supported, uint32_t *out_version, uint32_t *out_flags);
+// Current global lifecycle stage (RM_STAGE_*).
+int rm_host_stage(void);
+// 1 when the mod is active and ready for gameplay; 0 otherwise.
+int rm_host_mod_ready(const char *id);
+// Fill state (RM_MOD_STATE_*), global stage and failure/rejection reason (NUL-terminated). 0 ok, -1 invalid.
+int rm_host_mod_state(const char *id, int *out_state, int *out_stage, char *reason, size_t reason_cap);
+// Lua stage hooks: lua_ref is a Lua registry reference; host stores it and calls rm_lua_stage_hook_invoke/release.
+int rm_host_stage_hook_add_lua(void *owner, int stage, int lua_ref, int *out_handle);
+int rm_host_stage_hook_remove_lua(void *owner, int handle);
 
 // Called on the game thread once per frame (runtime/forge.c frame_update); drains events and emits host.frame.
 void runtime_mods_frame(float dt);
@@ -131,6 +150,14 @@ int rm_nvn_draw_get(RmNvnDrawInfo *out);  // 1 when a draw was seen; out->genera
 #define RM_NVN_DRAW_RING 16
 int rm_nvn_draws(RmNvnDrawInfo *out, int max);  // newest-first ring copy; returns count (0..min(max,16))
 void rm_nvn_draw_clear(void);
+
+// B4-min handshake identity snapshot (host-side, read-only; mapping semantics unchanged): copy the current B1.2b
+// mapping version and the first 16 bytes of the mapping digest ("sha256:" + 32 lowercase hex, e.g. the empty
+// mapping digest sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5 -> 4f53cda18c2baa0c0354bb5f9a3ecbe5). When the mapping
+// layer is unavailable (or the stored digest is malformed): *out_available = false, version 0 and an all-zero
+// digest; the values are safe to put on the wire (HELLO advertises version 0 + zero digest for "unavailable").
+// Output pointers may be NULL. Safe to call before runtime_mods_init (returns unavailable) and from any thread.
+void runtime_mods_identity_snapshot(uint32_t *out_version, uint8_t out_digest[16], bool *out_available);
 
 // Introspection for tests/logs.
 int runtime_mods_loaded_count(void);

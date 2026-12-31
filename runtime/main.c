@@ -1,12 +1,14 @@
 // MHGUXX-Relink entry: claim the guest window, load the modules, set up the kernel, run nn::init::Start on the
 // main thread.
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <dirent.h>
 #include <strings.h>
 
+#include "platform.h"
 #include "camera_jitter.h"
 #include "config.h"
 #include "gamelib.h"
@@ -20,6 +22,8 @@
 #include "runtime_render_hooks.h"
 #include "engine_module.h"
 #include "app_actions.h"
+#include "updatecheck.h"
+#include "game_install.h"
 #include "net/discord.h"
 #include "net/net.h"
 #include "net/ldn_mod.h"
@@ -33,10 +37,14 @@
 // OHOS deliberately does NOT include this: its ArkTS/napi shell calls the plain main() from a pthread
 // (ohos_window.c run_main). SDL_main.h would #define main SDL_main and break that entry.
 #endif
+#if !defined(__ANDROID__) && !defined(__OHOS__)
+#include <SDL3/SDL.h>  // (the MHGU/MHXX selector before the game starts)
+#endif
 
 #ifndef MHGU_VERSION
 #define MHGU_VERSION "unknown"  // (the Makefile gives the build's release: VERSION)
 #endif
+const char *g_port_version = MHGU_VERSION;  // (runtime/updatecheck.c)
 
 const char *g_game_dir = "game";  // folder holding exefs/ and romfs/ (the player's own dump)
 
@@ -92,7 +100,8 @@ static void boot(const char *root) {
     rm_render_bind_hooks((RmRenderRouteHookFn)hle_route_replace, (RmRenderRouteRestoreFn)hle_route_restore,
                          (RmRenderRouteLookupFn)hle_lookup_impl, (RmRenderRouteRegisterFn)hle_register);
     static const RmNetLdnOps ldn_ops = {vsock_host_open_udp, vsock_host_sendto, vsock_host_recvfrom, vsock_host_close,
-                                        ldn_own_ip, ldn_broadcast_ip};
+                                        ldn_own_ip, ldn_broadcast_ip, ldn_net_up, config_live_lag_compensation,
+                                        quest_join_actor_pending, vsock_host_traffic};
     rm_net_ldn_bind(&ldn_ops);
     kernel_init();
     dispatch_init();
@@ -101,10 +110,12 @@ static void boot(const char *root) {
     forge_init();  // (Forge plugins in the mods: runtime/forge.c)
     hpscale_init();  // (large monster HP by the number of hunters: runtime/hle/hpscale.c)
     { void equipcheck_init(void); equipcheck_init(); }  // (a red X for weapon types this game lacks: runtime/hle/equipcheck.c)
+    latejoin_init();  // (quests joined after their host departed: runtime/hle/latejoin.c)
     villagehub_init();  // (Village quests at the Hub / Pub counter: runtime/hle/villagehub.c)
     autojoin_init();  // (invited hubs joined by the game itself: runtime/hle/autojoin.c)
     rewardbox_init();  // (quest rewards: Send to the Item Box in one go: runtime/hle/rewardbox.c)
     hubak_init();  // (Autokick Cheaters as a row of the Create Hub window: runtime/hle/hubak.c)
+    questkick_init();  // (Kick Player in a hunt's Start Menu, for the hub's host: runtime/hle/questkick.c)
     urgentcredit_init();  // (Urgent quests count for all who clear them: runtime/hle/urgentcredit.c)
     mashrate_init();  // (mashing out of a stun at high frame rates: runtime/hle/mashrate.c)
     hatestep_init();  // (monsters' attention scores and noticing meters at high frame rates: runtime/hle/hatestep.c)
@@ -116,6 +127,7 @@ static void boot(const char *root) {
     inflate_init();  // (zlib's inflate_fast as host code, for loading: runtime/hle/inflate.c)
     walkcycle_init();  // ([Graphics] FixWalkCycle: the village walk's root motion evened out: runtime/hle/walkcycle.c)
     fastload_init();  // (shorter transitions when not in a network session: runtime/hle/fastload.c)
+    charlight_init();  // (hunters no longer dark after an area change, #569: runtime/hle/charlight.c)
     partmodel_init();  // (files that fail to load tried again, a hunter's missing armour loaded again: runtime/hle/partmodel.c)
     limiter_init();  // (the frame limiter sleeps instead of turning on the clock, MHGU_SLEEP_LIMITER: runtime/hle/limiter.c)
     movelog_init();  // (debug, MHGU_LOG_MOVES: runtime/hle/movelog.c)
@@ -145,6 +157,7 @@ static void boot(const char *root) {
     { void ldn_friends_start(void); ldn_friends_start(); }  // (friends on the hub server: runtime/net/ldn.c; after ui_init's SaveLocation)
     { void sampler_init(void); sampler_init(); }  // (debug, Windows, MHGU_SAMPLE: runtime/sampler.c)
     runtime_mods_init(MHGU_VERSION);
+    handshake_init();  // (B4-min HELLO transport/switch/report: runtime/net/handshake.c; identity mapping is loaded)
     if (runtime_mods_content_pending()) gu_content_init();
     forge_finish_staging();  // freeze the module table before guest threads start
     runtime_mods_visit_loaded(rm_shader_load);
@@ -254,6 +267,84 @@ static bool game_files_problem(const char *data, char *msg, size_t size) {
     return false;
 }
 
+#if !defined(__ANDROID__) && !defined(__OHOS__)
+// The existing MHGUXX-Relink entry is also the game selector: when the MHXX runtime is beside it, ask which game to
+// start. MHGU continues in this process (the MHGU runtime itself); MHXX is started from its own folder.
+static bool file_exists(const char *path) {
+    SDL_PathInfo info;
+    return SDL_GetPathInfo(path, &info) && info.type == SDL_PATHTYPE_FILE;
+}
+
+static bool find_mhxx_runtime(char *exe, size_t exe_size, char *dir, size_t dir_size) {
+    char self[4096];
+    if (!plat_exe_path(self, sizeof self)) return false;
+    char *slash = strrchr(self, '/');
+#ifdef _WIN32
+    char *back = strrchr(self, '\\');
+    if (back > slash) slash = back;
+#endif
+    if (!slash) return false;
+    *slash = 0;
+    static const char *const names[] = {
+#ifdef _WIN32
+        "MHXX Recomp.exe",
+#else
+        "mhgurecomp",
+#endif
+        NULL,
+    };
+    static const char *const folders[] = {"MHXX", "../mhxx/build", "mhxx/build", "../mhxx/build-linux", NULL};
+    for (int f = 0; folders[f]; f++)
+        for (int n = 0; names[n]; n++) {
+            char path[4096];
+            int len = snprintf(path, sizeof path, "%s/%s/%s", self, folders[f], names[n]);
+            if (len <= 0 || (size_t)len >= sizeof path || !file_exists(path)) continue;
+            snprintf(exe, exe_size, "%s", path);
+            snprintf(dir, dir_size, "%s/%s", self, folders[f]);
+            return true;
+        }
+    return false;
+}
+
+static int choose_game(void) {
+    static const SDL_MessageBoxButtonData buttons[] = {
+        {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "MHGU - Generations Ultimate"},
+        {0, 2, "MHXX - Double Cross"},
+    };
+    const SDL_MessageBoxData data = {
+        SDL_MESSAGEBOX_INFORMATION, NULL, "MHGUXX-Relink",
+        "Choose a game.\n\nMHGU: Monster Hunter Generations Ultimate\nMHXX: Monster Hunter XX\n\n"
+        "Each game keeps its own files, mods, saves and settings.",
+        2, buttons, NULL,
+    };
+    int button = 0;
+    if (!SDL_ShowMessageBox(&data, &button)) {
+        LOG("[main] game selector failed: %s (starting MHGU)\n", SDL_GetError());
+        return 1;
+    }
+    return button;
+}
+
+static bool launch_mhxx(const char *exe_path, const char *folder) {
+    const char *args[] = {exe_path, NULL};
+    SDL_PropertiesID props = SDL_CreateProperties();
+    if (!props) return false;
+    SDL_SetPointerProperty(props, SDL_PROP_PROCESS_CREATE_ARGS_POINTER, (void *)args);
+    SDL_SetStringProperty(props, SDL_PROP_PROCESS_CREATE_WORKING_DIRECTORY_STRING, folder);
+    SDL_SetBooleanProperty(props, SDL_PROP_PROCESS_CREATE_BACKGROUND_BOOLEAN, true);
+    SDL_Process *child = SDL_CreateProcessWithProperties(props);
+    SDL_DestroyProperties(props);
+    if (!child) {
+        LOG("[main] cannot start MHXX: %s\n", SDL_GetError());
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "MHGUXX-Relink",
+                                 "Cannot start Monster Hunter XX. Keep the MHXX folder next to MHGUXX-Relink.", NULL);
+        return false;
+    }
+    SDL_DestroyProcess(child);
+    return true;
+}
+#endif
+
 #if defined(__ANDROID__) || defined(__OHOS__)
 bool android_offer_import(const char *msg, char *data, size_t size);  // (runtime/platform/android.c, ohos.c)
 void android_game_folder(char *out, size_t size);
@@ -269,6 +360,56 @@ int main(int argc, char **argv) {
     ui_capture_launch_args(argc, argv);
     plat_init();
     setvbuf(stderr, NULL, _IONBF, 0);
+    {   // The existing entry installs the player's own game files (no second launcher):
+        //   mhguxx-relink --install-game game.nsp --install-update update.nsp --install-keys prod.keys
+        //                 [--install-patch patch.zip] [--install-dir data] [--install-mods mods]
+        const char *ig_game = NULL, *ig_update = NULL, *ig_keys = NULL, *ig_patch = NULL, *ig_dir = NULL, *ig_mods = NULL;
+        const char *ig_mod = NULL, *ig_cache = "cache", *ig_report_out = "report.txt";
+        bool ig_clean = false, ig_report = false, ig_check = false;
+        for (int i = 1; i < argc; i++) {
+            if (!strcmp(argv[i], "--install-game") && i + 1 < argc) ig_game = argv[++i];
+            else if (!strcmp(argv[i], "--install-update") && i + 1 < argc) ig_update = argv[++i];
+            else if (!strcmp(argv[i], "--install-keys") && i + 1 < argc) ig_keys = argv[++i];
+            else if (!strcmp(argv[i], "--install-patch") && i + 1 < argc) ig_patch = argv[++i];
+            else if (!strcmp(argv[i], "--install-dir") && i + 1 < argc) ig_dir = argv[++i];
+            else if (!strcmp(argv[i], "--install-mods") && i + 1 < argc) ig_mods = argv[++i];
+            else if (!strcmp(argv[i], "--install-mod") && i + 1 < argc) ig_mod = argv[++i];
+            else if (!strcmp(argv[i], "--clean-cache")) ig_clean = true;
+            else if (!strcmp(argv[i], "--cache-dir") && i + 1 < argc) ig_cache = argv[++i];
+            else if (!strcmp(argv[i], "--report")) ig_report = true;
+            else if (!strcmp(argv[i], "--report-out") && i + 1 < argc) ig_report_out = argv[++i];
+            else if (!strcmp(argv[i], "--check-pc")) ig_check = true;
+        }
+        if (ig_game) {
+            if (!ig_update || !ig_keys) {
+                fprintf(stderr, "Usage: %s --install-game <game.nsp|xci> --install-update <1.4.0 update.nsp> "
+                                "--install-keys <prod.keys> [--install-patch <mod.zip>] [--install-dir data] [--install-mods mods]\n",
+                        argv[0]);
+                return 2;
+            }
+            return game_install_cli(ig_game, ig_update, ig_keys, ig_patch, ig_dir, ig_mods);
+        }
+        if (ig_mod) return game_install_mod_cli(ig_mod, ig_mods);
+        if (ig_clean) return game_clean_cache_cli(ig_cache);
+        if (ig_report) return game_report_cli(MHGU_VERSION, ig_report_out);
+        if (ig_check) return game_check_pc_cli();
+    }
+#if !defined(__ANDROID__) && !defined(__OHOS__)
+    {
+        char mhxx[4096], mhxx_dir[4096];
+        if (find_mhxx_runtime(mhxx, sizeof mhxx, mhxx_dir, sizeof mhxx_dir)) {
+            const char *forced = getenv("MHGU_GAME_SELECT");
+            int choice = forced && !strcasecmp(forced, "mhxx") ? 2
+                         : forced && !strcasecmp(forced, "mhgu") ? 1
+                         : choose_game();
+            if (choice == 2) {
+                if (launch_mhxx(mhxx, mhxx_dir)) return 0;
+                return 1;
+            }
+            if (choice != 1) return 0;  // closed the selector
+        }
+    }
+#endif
     bool given = false;
     for (int i = 1; i < argc; i++)
         if (argv[i][0] != '-') g_game_dir = argv[i], given = true;
@@ -325,6 +466,7 @@ int main(int argc, char **argv) {
         if (startup_aspect > 0.0f) config_set_startup_aspect(startup_aspect);
     }
     ui_init();
+    update_check_start();  // (a newer release noted in the game: runtime/updatecheck.c)
 #if !defined(__ANDROID__) && !defined(__OHOS__)
     engine_modules_init(MHGU_VERSION);  // (the ones engine_modules/enabled.txt lists: runtime/engine_module.c)
 #endif

@@ -531,6 +531,24 @@ static int l_insn_remove(lua_State *L) {
     lua_pushboolean(L, 1);
     return 1;
 }
+static int l_style_query(lua_State *L) {
+    lua_Integer actor;
+    if (!arg_int(L, 1, &actor) || actor < 0 || actor > 0xffffffffLL)
+        return api_err(L, "style_query: expected guest hunter address");
+    lua_pushinteger(L, rm_host_style_query((uint32_t)actor));
+    return 1;
+}
+static int l_style_filter(lua_State *L) {
+    lua_Integer handle, id, arg;
+    if (!arg_int(L, 1, &handle) || handle < 1 || handle > 0x7fffffff ||
+        !arg_int(L, 2, &id) || id < 10 || id > 65535 ||
+        !arg_int(L, 3, &arg) || arg < 0 || arg > 3)
+        return api_err(L, "style_filter: expected hook handle, style 10..65535 and actor r0..r3");
+    if (rm_host_style_filter(lua_mod(L), (int)handle, (uint32_t)id, (uint32_t)arg))
+        return api_err(L, "%s", rm_host_last_error());
+    lua_pushboolean(L, 1);
+    return 1;
+}
 static int l_hook_remove(lua_State *L) {
     RmMod *m = lua_mod(L);
     lua_Integer handle;
@@ -575,7 +593,8 @@ static int l_call_arg(lua_State *L) {
     RmMod *m = lua_mod(L);
     lua_Integer id, idx;
     if (!arg_int(L, 1, &id)) return api_err(L, "invalid call handle");
-    if (!arg_int(L, 2, &idx) || idx < 0 || idx > 7) return api_err(L, "argument index out of range (0..7)");
+    if (!arg_int(L, 2, &idx) || idx < 0 || idx >= 4 + (lua_Integer)RM_CALL_STACK_ARG_MAX)
+        return api_err(L, "argument index out of range (0..%u)", 4u + RM_CALL_STACK_ARG_MAX - 1u);
     uint32_t v = 0;
     if (rm_host_call_arg(m, (long long)id, (int)idx, &v) != 0) return api_err(L, "%s", rm_host_last_error());
     lua_pushinteger(L, (lua_Integer)v);
@@ -595,20 +614,69 @@ static int l_call_set_arg(lua_State *L) {
 
 static int l_call_result(lua_State *L) {
     RmMod *m = lua_mod(L);
-    lua_Integer id;
+    lua_Integer id, idx = 0;
     if (!arg_int(L, 1, &id)) return api_err(L, "invalid call handle");
+    if (lua_gettop(L) >= 2 && !lua_isnil(L, 2) && (!arg_int(L, 2, &idx) || idx < 0 || idx > 3))
+        return api_err(L, "result index out of range (0..3)");
     uint32_t v = 0;
-    if (rm_host_call_result(m, (long long)id, &v) != 0) return api_err(L, "%s", rm_host_last_error());
+    if (rm_host_call_result_at(m, (long long)id, (int)idx, &v) != 0) return api_err(L, "%s", rm_host_last_error());
     lua_pushinteger(L, (lua_Integer)v);
     return 1;
 }
 
 static int l_call_set_result(lua_State *L) {
     RmMod *m = lua_mod(L);
-    lua_Integer id, val;
+    lua_Integer id, val, idx = 0;
     if (!arg_int(L, 1, &id)) return api_err(L, "invalid call handle");
     if (!arg_int(L, 2, &val)) return api_err(L, "result must be integer");
-    if (rm_host_call_set_result(m, (long long)id, (uint32_t)val) != 0) return api_err(L, "%s", rm_host_last_error());
+    if (lua_gettop(L) >= 3 && !lua_isnil(L, 3) && (!arg_int(L, 3, &idx) || idx < 0 || idx > 3))
+        return api_err(L, "result index out of range (0..3)");
+    if (rm_host_call_set_result_at(m, (long long)id, (int)idx, (uint32_t)val) != 0)
+        return api_err(L, "%s", rm_host_last_error());
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+// P1 hook frame extensions: raw 32-bit VFP/SIMD words and r1-r3 result access.
+static int l_call_arg_vfp(lua_State *L) {
+    RmMod *m = lua_mod(L);
+    lua_Integer id, idx;
+    if (!arg_int(L, 1, &id)) return api_err(L, "invalid call handle");
+    if (!arg_int(L, 2, &idx) || idx < 0 || idx > 63) return api_err(L, "VFP index out of range (0..63)");
+    uint32_t v = 0;
+    if (rm_host_call_arg_vfp(m, (long long)id, (int)idx, &v) != 0) return api_err(L, "%s", rm_host_last_error());
+    lua_pushinteger(L, (lua_Integer)v);
+    return 1;
+}
+static int l_call_set_arg_vfp(lua_State *L) {
+    RmMod *m = lua_mod(L);
+    lua_Integer id, idx, val;
+    if (!arg_int(L, 1, &id)) return api_err(L, "invalid call handle");
+    if (!arg_int(L, 2, &idx) || idx < 0 || idx > 63) return api_err(L, "VFP index out of range (0..63)");
+    if (!arg_int(L, 3, &val)) return api_err(L, "VFP word must be integer");
+    if (rm_host_call_set_arg_vfp(m, (long long)id, (int)idx, (uint32_t)val) != 0)
+        return api_err(L, "%s", rm_host_last_error());
+    lua_pushboolean(L, 1);
+    return 1;
+}
+static int l_call_result_vfp(lua_State *L) {
+    RmMod *m = lua_mod(L);
+    lua_Integer id, idx;
+    if (!arg_int(L, 1, &id)) return api_err(L, "invalid call handle");
+    if (!arg_int(L, 2, &idx) || idx < 0 || idx > 63) return api_err(L, "VFP index out of range (0..63)");
+    uint32_t v = 0;
+    if (rm_host_call_result_vfp(m, (long long)id, (int)idx, &v) != 0) return api_err(L, "%s", rm_host_last_error());
+    lua_pushinteger(L, (lua_Integer)v);
+    return 1;
+}
+static int l_call_set_result_vfp(lua_State *L) {
+    RmMod *m = lua_mod(L);
+    lua_Integer id, idx, val;
+    if (!arg_int(L, 1, &id)) return api_err(L, "invalid call handle");
+    if (!arg_int(L, 2, &idx) || idx < 0 || idx > 63) return api_err(L, "VFP index out of range (0..63)");
+    if (!arg_int(L, 3, &val)) return api_err(L, "VFP word must be integer");
+    if (rm_host_call_set_result_vfp(m, (long long)id, (int)idx, (uint32_t)val) != 0)
+        return api_err(L, "%s", rm_host_last_error());
     lua_pushboolean(L, 1);
     return 1;
 }
@@ -831,6 +899,225 @@ static int l_call_point(lua_State *L) {
     lua_pushinteger(L, (lua_Integer)out);
     return 1;
 }
+
+// ---- raw full-frame guest call: rm.guest_call_raw(addr, frame[, opts]) / rm.call_point_raw(name, frame[, opts]) --
+typedef struct {
+    uint32_t r[4];
+    uint32_t *stack;
+    uint32_t stack_words;
+    uint32_t v[RM_GUEST_RAW_VFP_WORDS];
+    int original, have_original;
+} LuaRawFrame;
+
+static void raw_frame_free(LuaRawFrame *f) {
+    free(f->stack);
+    f->stack = NULL;
+    f->stack_words = 0;
+}
+
+// frame = { r = {r0,r1,r2,r3}, stack = {word0,...}, v = {raw 32-bit VFP words},
+//           f = {s0_float, s1_float, ...}, d = {d0_double, d1_double, ...}, original = bool }
+// `v` is applied first, then `f` (s0..s63) and `d` (d0..d31) override the corresponding raw words. Tables are keyed
+// by 1-based indices (r[1] = r0, stack[1] = word at SP+0, v[1] = s0, f[1] = s0, d[1] = d0); sparse tables work
+// (e.g. v = {[33] = word}, d = {[3] = 8.25}), missing entries are 0. Numeric non-integer keys are rejected.
+static int raw_table_max_key(lua_State *L, const char *what, lua_Integer max, char *err, size_t errsz, lua_Integer *out) {
+    lua_Integer m = 0;
+    lua_pushnil(L);
+    while (lua_next(L, -2)) {
+        lua_Integer k;
+        if (!arg_int(L, -2, &k) || k < 1 || k > max) {
+            lua_pop(L, 2);
+            snprintf(err, errsz, "frame.%s keys must be integers 1..%lld", what, (long long)max);
+            return -1;
+        }
+        if (k > m) m = k;
+        lua_pop(L, 1);
+    }
+    *out = m;
+    return 0;
+}
+
+static int raw_frame_parse(lua_State *L, int tidx, LuaRawFrame *f, char *err, size_t errsz) {
+    memset(f, 0, sizeof *f);
+    if (lua_isnoneornil(L, tidx)) return 0;
+    if (!lua_istable(L, tidx)) { snprintf(err, errsz, "frame must be a table"); return -1; }
+    lua_Integer k;
+    // r: r0..r3 (keys 1..4)
+    lua_getfield(L, tidx, "r");
+    if (!lua_isnil(L, -1)) {
+        if (!lua_istable(L, -1)) { lua_pop(L, 1); snprintf(err, errsz, "frame.r must be a table of 0..4 integers"); return -1; }
+        lua_pushnil(L);
+        while (lua_next(L, -2)) {
+            if (!arg_int(L, -2, &k) || k < 1 || k > 4) {
+                lua_pop(L, 3);
+                snprintf(err, errsz, "frame.r keys must be integers 1..4 (r0-r3)");
+                return -1;
+            }
+            lua_Integer v;
+            if (!arg_int(L, -1, &v)) { lua_pop(L, 3); snprintf(err, errsz, "frame.r[%d] must be integer", (int)k); return -1; }
+            f->r[k - 1] = (uint32_t)v;
+            lua_pop(L, 1);
+        }
+    }
+    lua_pop(L, 1);
+    // stack: stack words at SP+0.. (keys 1..RM_GUEST_RAW_MAX_STACK_WORDS; sparse keys allocate up to the max key)
+    lua_getfield(L, tidx, "stack");
+    if (!lua_isnil(L, -1)) {
+        if (!lua_istable(L, -1)) {
+            lua_pop(L, 1);
+            snprintf(err, errsz, "frame.stack must be a table of 0..%u integers", RM_GUEST_RAW_MAX_STACK_WORDS);
+            return -1;
+        }
+        lua_Integer maxk = 0;
+        if (raw_table_max_key(L, "stack", (lua_Integer)RM_GUEST_RAW_MAX_STACK_WORDS, err, errsz, &maxk) != 0) {
+            lua_pop(L, 1);
+            return -1;
+        }
+        if (maxk > 0) {
+            f->stack = calloc((size_t)maxk, sizeof *f->stack);
+            if (!f->stack) { lua_pop(L, 1); snprintf(err, errsz, "out of memory for frame.stack"); return -1; }
+            f->stack_words = (uint32_t)maxk;
+        }
+        lua_pushnil(L);
+        while (lua_next(L, -2)) {
+            if (!arg_int(L, -2, &k) || k < 1) { lua_pop(L, 3); snprintf(err, errsz, "frame.stack keys must be positive integers"); return -1; }
+            lua_Integer v;
+            if (!arg_int(L, -1, &v)) { lua_pop(L, 3); snprintf(err, errsz, "frame.stack[%d] must be integer", (int)k); return -1; }
+            f->stack[k - 1] = (uint32_t)v;
+            lua_pop(L, 1);
+        }
+    }
+    lua_pop(L, 1);
+    // v: raw 32-bit VFP/SIMD words (keys 1..64 = s0..s63)
+    lua_getfield(L, tidx, "v");
+    if (!lua_isnil(L, -1)) {
+        if (!lua_istable(L, -1)) { lua_pop(L, 1); snprintf(err, errsz, "frame.v must be a table of 0..64 raw 32-bit words"); return -1; }
+        lua_pushnil(L);
+        while (lua_next(L, -2)) {
+            if (!arg_int(L, -2, &k) || k < 1 || k > (lua_Integer)RM_GUEST_RAW_VFP_WORDS) {
+                lua_pop(L, 3);
+                snprintf(err, errsz, "frame.v keys must be integers 1..%u (s0-s63)", RM_GUEST_RAW_VFP_WORDS);
+                return -1;
+            }
+            lua_Integer v;
+            if (!arg_int(L, -1, &v)) { lua_pop(L, 3); snprintf(err, errsz, "frame.v[%d] must be a 32-bit integer word", (int)k); return -1; }
+            f->v[k - 1] = (uint32_t)v;
+            lua_pop(L, 1);
+        }
+    }
+    lua_pop(L, 1);
+    // f: floats mapped to s0..s63 (IEEE-754 binary32 words), overriding v
+    lua_getfield(L, tidx, "f");
+    if (!lua_isnil(L, -1)) {
+        if (!lua_istable(L, -1)) { lua_pop(L, 1); snprintf(err, errsz, "frame.f must be a table of 0..64 numbers (s0-s63)"); return -1; }
+        lua_pushnil(L);
+        while (lua_next(L, -2)) {
+            if (!arg_int(L, -2, &k) || k < 1 || k > (lua_Integer)RM_GUEST_RAW_VFP_WORDS) {
+                lua_pop(L, 3);
+                snprintf(err, errsz, "frame.f keys must be integers 1..%u (s0-s63)", RM_GUEST_RAW_VFP_WORDS);
+                return -1;
+            }
+            if (!lua_isnumber(L, -1)) { lua_pop(L, 3); snprintf(err, errsz, "frame.f[%d] must be a number", (int)k); return -1; }
+            float fv = (float)lua_tonumber(L, -1);
+            memcpy(&f->v[k - 1], &fv, sizeof fv);
+            lua_pop(L, 1);
+        }
+    }
+    lua_pop(L, 1);
+    // d: doubles mapped to d0..d31 (two little-endian words per double), overriding v/f
+    lua_getfield(L, tidx, "d");
+    if (!lua_isnil(L, -1)) {
+        if (!lua_istable(L, -1)) { lua_pop(L, 1); snprintf(err, errsz, "frame.d must be a table of 0..32 numbers (d0-d31)"); return -1; }
+        lua_pushnil(L);
+        while (lua_next(L, -2)) {
+            if (!arg_int(L, -2, &k) || k < 1 || k > (lua_Integer)(RM_GUEST_RAW_VFP_WORDS / 2)) {
+                lua_pop(L, 3);
+                snprintf(err, errsz, "frame.d keys must be integers 1..%u (d0-d31)", RM_GUEST_RAW_VFP_WORDS / 2);
+                return -1;
+            }
+            if (!lua_isnumber(L, -1)) { lua_pop(L, 3); snprintf(err, errsz, "frame.d[%d] must be a number", (int)k); return -1; }
+            double dv = (double)lua_tonumber(L, -1);
+            uint32_t w[2];
+            memcpy(w, &dv, sizeof w);
+            f->v[2 * (size_t)(k - 1)] = w[0];
+            f->v[2 * (size_t)(k - 1) + 1] = w[1];
+            lua_pop(L, 1);
+        }
+    }
+    lua_pop(L, 1);
+    lua_getfield(L, tidx, "original");
+    if (!lua_isnil(L, -1)) {
+        f->original = lua_toboolean(L, -1) ? 1 : 0;
+        f->have_original = 1;
+    }
+    lua_pop(L, 1);
+    return 0;
+}
+
+// Shared runner for rm.guest_call_raw / rm.call_point_raw. Returns 1 value (result table) or nil, err.
+static int raw_call_exec(lua_State *L, RmMod *m, uint32_t addr, int frame_idx, int opts_idx, int default_original) {
+    LuaRawFrame f;
+    char err[180];
+    if (raw_frame_parse(L, frame_idx, &f, err, sizeof err) != 0) { raw_frame_free(&f); return api_err(L, "%s", err); }
+    int original = default_original;
+    if (f.have_original) original = f.original;
+    if (!lua_isnoneornil(L, opts_idx)) {
+        if (!lua_istable(L, opts_idx)) { raw_frame_free(&f); return api_err(L, "opts must be a table"); }
+        lua_getfield(L, opts_idx, "original");
+        if (!lua_isnil(L, -1)) original = lua_toboolean(L, -1) ? 1 : 0;
+        lua_pop(L, 1);
+    }
+    RmGuestCallRawV1 in;
+    memset(&in, 0, sizeof in);
+    in.size = (uint32_t)sizeof in;
+    in.version = RM_GUEST_RAW_VERSION;
+    in.flags = original ? RM_GUEST_RAW_ORIGINAL : 0;
+    in.addr = addr;
+    memcpy(in.r, f.r, sizeof in.r);
+    in.stack_words = f.stack_words;
+    in.stack = f.stack;
+    memcpy(in.v, f.v, sizeof in.v);
+    RmGuestResultRawV1 out;
+    memset(&out, 0, sizeof out);
+    out.size = (uint32_t)sizeof out;
+    out.version = RM_GUEST_RAW_VERSION;
+    int rc = rm_host_guest_call_raw(m, &in, &out);
+    raw_frame_free(&f);
+    if (rc != 0) return api_err(L, "%s", rm_host_last_error());
+    lua_createtable(L, 0, 4);
+    lua_createtable(L, 4, 0);
+    for (int i = 0; i < 4; i++) { lua_pushinteger(L, (lua_Integer)out.r[i]); lua_rawseti(L, -2, i + 1); }
+    lua_setfield(L, -2, "r");
+    lua_pushinteger(L, (lua_Integer)out.r12);
+    lua_setfield(L, -2, "r12");
+    lua_pushinteger(L, (lua_Integer)out.fpscr);
+    lua_setfield(L, -2, "fpscr");
+    lua_createtable(L, (int)RM_GUEST_RAW_VFP_WORDS, 0);
+    for (uint32_t i = 0; i < RM_GUEST_RAW_VFP_WORDS; i++) {
+        lua_pushinteger(L, (lua_Integer)out.v[i]);
+        lua_rawseti(L, -2, (int)i + 1);
+    }
+    lua_setfield(L, -2, "v");
+    return 1;
+}
+
+static int l_guest_call_raw(lua_State *L) {
+    RmMod *m = lua_mod(L);
+    lua_Integer addr;
+    if (!arg_int(L, 1, &addr) || addr < 0 || addr > 0xffffffffLL)
+        return api_err(L, "guest_call_raw: invalid guest address");
+    return raw_call_exec(L, m, (uint32_t)addr, 2, 3, 0);
+}
+
+static int l_call_point_raw(lua_State *L) {
+    RmMod *m = lua_mod(L);
+    if (lua_type(L, 1) != LUA_TSTRING) return api_err(L, "call_point_raw: named point required");
+    const char *name = lua_tostring(L, 1);
+    uint32_t addr = rm_host_point_addr(name);
+    if (!addr) return api_err(L, "call_point_raw: unknown named point '%s'", name ? name : "?");
+    return raw_call_exec(L, m, addr, 2, 3, 1);
+}
+
 static int l_guest_read_u32(lua_State *L) {
     RmMod *m = lua_mod(L);
     lua_Integer addr;
@@ -1515,6 +1802,40 @@ static int l_net_recvfrom(lua_State *L) {
 static int l_net_close(lua_State *L) {
     rm_host_net_close((int)luaL_checkinteger(L, 1));
     lua_pushboolean(L, 1);
+    return 1;
+}
+static int l_quest_party(lua_State *L) {
+    RmQuestPartyV1 s = {.size = sizeof s};
+    int rc = rm_host_quest_party(lua_mod(L), &s);
+    if (rc < 0) return api_err(L, "%s", rm_host_last_error());
+    if (rc > 0) { lua_pushnil(L); return 1; }
+    lua_createtable(L, 0, 5);
+    lua_pushinteger(L, s.quest_id); lua_setfield(L, -2, "quest_id");
+    lua_pushinteger(L, s.local_seat); lua_setfield(L, -2, "local_seat");
+    lua_pushinteger(L, s.connected_mask); lua_setfield(L, -2, "connected_mask");
+    lua_pushinteger(L, s.ready_mask); lua_setfield(L, -2, "ready_mask");
+    lua_createtable(L, 4, 0);
+    for (unsigned i = 0; i < 4; i++) {
+        const RmQuestMemberV1 *m = &s.members[i];
+        lua_createtable(L, 0, 5);
+        lua_pushinteger(L, m->member_id); lua_setfield(L, -2, "member_id");
+        lua_pushinteger(L, m->actor); lua_setfield(L, -2, "actor");
+        lua_pushinteger(L, m->weapon); lua_setfield(L, -2, "weapon");
+        lua_pushinteger(L, m->area); lua_setfield(L, -2, "area");
+        lua_pushboolean(L, m->alive); lua_setfield(L, -2, "alive");
+        lua_rawseti(L, -2, (int)i + 1);
+    }
+    lua_setfield(L, -2, "members");
+    return 1;
+}
+
+static int l_net_ldn_status(lua_State *L) {
+    RmNetLdnStatusV1 s = {.size = sizeof s};
+    if (rm_host_net_ldn_status(lua_mod(L), &s)) return api_err(L, "%s", rm_host_last_error());
+    lua_createtable(L, 0, 3);
+    lua_pushboolean(L, s.connected); lua_setfield(L, -2, "connected");
+    lua_pushboolean(L, s.lag_compensation); lua_setfield(L, -2, "lag_compensation");
+    lua_pushstring(L, s.local_ip); lua_setfield(L, -2, "local_ip");
     return 1;
 }
 static int l_net_ldn_open(lua_State *L) {
@@ -2383,13 +2704,16 @@ static int l_register_content(lua_State *L) {
 }
 
 // Cross-mod content ID claims: rm.content_claim(kind, id) -> true | nil, err;
-// rm.content_alloc(kind, first, last) -> id | nil, err. Kinds: weapon_piece/weapon (0x100..0xffff),
-// icon_slot/icon (128..255), style_id/style (10..65535), model_id/model (0..65535).
+// rm.content_alloc(kind, first, last) -> id | nil, err. Guest-bound kinds keep their u16/u8 ranges:
+// weapon_piece/weapon (0x100..0xffff), icon_slot/icon (128..255), style_id/style (10..65535),
+// model_id/model (0..65535), weapon_type (16..65535). U28a catalog-only kinds accept the full u32 space:
+// item/equipment/trait/monster/quest/map/recipe (0x100..0xffffffff), custom (1..0xffffffff); the host range
+// check is authoritative, so guest-bound kinds still reject >0xffff (or >255 for icon_slot) with a range error.
 static int l_content_claim(lua_State *L) {
     RmMod *m = lua_mod(L);
     const char *kind = luaL_checkstring(L, 1);
     lua_Integer id = 0;
-    if (!arg_int(L, 2, &id) || id < 0 || id > 0xffff) return api_err(L, "content_claim: id must be 0..65535");
+    if (!arg_int(L, 2, &id) || id < 0 || id > 0xffffffffLL) return api_err(L, "content_claim: id must be 0..0xffffffff");
     if (rm_host_content_claim(m, kind, (uint32_t)id) != 1) {
         lua_pushnil(L); lua_pushstring(L, rm_host_last_error()); return 2;
     }
@@ -2399,8 +2723,8 @@ static int l_content_alloc(lua_State *L) {
     RmMod *m = lua_mod(L);
     const char *kind = luaL_checkstring(L, 1);
     lua_Integer first = 0, last = 0;
-    if (!arg_int(L, 2, &first) || !arg_int(L, 3, &last) || first < 0 || last < 0 || first > 0xffff || last > 0xffff)
-        return api_err(L, "content_alloc: first/last must be 0..65535");
+    if (!arg_int(L, 2, &first) || !arg_int(L, 3, &last) || first < 0 || last < 0 || first > 0xffffffffLL || last > 0xffffffffLL)
+        return api_err(L, "content_alloc: first/last must be 0..0xffffffff");
     uint32_t out = 0;
     if (rm_host_content_alloc(m, kind, (uint32_t)first, (uint32_t)last, &out) != 0) {
         lua_pushnil(L); lua_pushstring(L, rm_host_last_error()); return 2;
@@ -2413,7 +2737,7 @@ static int l_content_meta(lua_State *L) {
     RmMod *m = lua_mod(L);
     const char *kind = luaL_checkstring(L, 1);
     lua_Integer id = 0;
-    if (!arg_int(L, 2, &id) || id < 0 || id > 0xffff) return api_err(L, "content_meta: id must be 0..65535");
+    if (!arg_int(L, 2, &id) || id < 0 || id > 0xffffffffLL) return api_err(L, "content_meta: id must be 0..0xffffffff");
     size_t len = 0; const char *json = luaL_checklstring(L, 3, &len);
     if (memchr(json, 0, len)) return api_err(L, "content_meta: embedded NUL");
     if (rm_host_content_meta_set(m, kind, (uint32_t)id, json) != 0) return api_err(L, "%s", rm_host_last_error());
@@ -2422,7 +2746,7 @@ static int l_content_meta(lua_State *L) {
 static int l_content_meta_get(lua_State *L) {
     const char *kind = luaL_checkstring(L, 1);
     lua_Integer id = 0;
-    if (!arg_int(L, 2, &id) || id < 0 || id > 0xffff) return api_err(L, "content_meta_get: id must be 0..65535");
+    if (!arg_int(L, 2, &id) || id < 0 || id > 0xffffffffLL) return api_err(L, "content_meta_get: id must be 0..0xffffffff");
     const char *owner = NULL;
     const char *json = rm_host_content_meta_get(kind, (uint32_t)id, &owner);
     if (!json) { lua_pushnil(L); lua_pushnil(L); return 2; }
@@ -2448,6 +2772,7 @@ static int l_content_list(lua_State *L) {
 // P2.1 global equipment/content instances: rm.instance_create(kind, content_id, level, json?) -> id | nil, err;
 // rm.instance_get(id) -> {id, kind, content_id, level, owner, meta} | nil; rm.instance_list([kind]) -> array;
 // rm.instance_update(id, level, json?) -> true | nil, err; rm.instance_delete(id) -> true | nil, err.
+// content_id follows the kind's claim range (U28a catalog-only u32; guest-bound kinds still u16/u8).
 static void push_instance(lua_State *L, uint32_t id, const char *kind, uint32_t cid, uint32_t level, const char *owner, const char *json) {
     lua_createtable(L, 0, 6);
     lua_pushinteger(L, (lua_Integer)id); lua_setfield(L, -2, "id");
@@ -2461,7 +2786,7 @@ static int l_instance_create(lua_State *L) {
     RmMod *m = lua_mod(L);
     const char *kind = luaL_checkstring(L, 1);
     lua_Integer cid = 0, level = 1;
-    if (!arg_int(L, 2, &cid) || cid < 0 || cid > 0xffff) return api_err(L, "instance_create: content_id must be 0..65535");
+    if (!arg_int(L, 2, &cid) || cid < 0 || cid > 0xffffffffLL) return api_err(L, "instance_create: content_id must be 0..0xffffffff");
     if (lua_gettop(L) >= 3 && !lua_isnil(L, 3) && (!arg_int(L, 3, &level) || level < 0 || level > 32))
         return api_err(L, "instance_create: level must be 0..32");
     const char *json = lua_gettop(L) >= 4 && !lua_isnil(L, 4) ? luaL_checkstring(L, 4) : NULL;
@@ -2631,6 +2956,105 @@ static int l_mod_version(lua_State *L) {
     return 1;
 }
 
+// ----------------------------------------------------------------------------- v18 capabilities / lifecycle / readiness
+
+static const char *stage_name(int stage) {
+    switch (stage) {
+        case RM_STAGE_PRE_REGISTER: return "pre_register";
+        case RM_STAGE_REGISTER: return "register";
+        case RM_STAGE_SETUP: return "setup";
+        case RM_STAGE_READY: return "ready";
+        case RM_STAGE_SHUTDOWN: return "shutdown";
+        default: return "?";
+    }
+}
+
+static const char *mod_state_name(int state) {
+    switch (state) {
+        case RM_MOD_STATE_ABSENT: return "absent";
+        case RM_MOD_STATE_REGISTERING: return "registering";
+        case RM_MOD_STATE_SETUP: return "setup";
+        case RM_MOD_STATE_READY: return "ready";
+        case RM_MOD_STATE_FAILED: return "failed";
+        case RM_MOD_STATE_DISABLED: return "disabled";
+        default: return "absent";
+    }
+}
+
+// rm.capability(id) / rm.capability_flags(id): unknown, unavailable or invalid ids answer 0 (no error raised).
+static int l_capability(lua_State *L) {
+    lua_Integer id = 0;
+    if (!arg_int(L, 1, &id) || id <= 0 || id > 0xffffffffLL) { lua_pushinteger(L, 0); return 1; }
+    uint32_t supported = 0, version = 0, flags = 0;
+    rm_host_capability_query((uint32_t)id, &supported, &version, &flags);
+    lua_pushinteger(L, (lua_Integer)(supported ? version : 0));
+    return 1;
+}
+
+static int l_capability_flags(lua_State *L) {
+    lua_Integer id = 0;
+    if (!arg_int(L, 1, &id) || id <= 0 || id > 0xffffffffLL) { lua_pushinteger(L, 0); return 1; }
+    uint32_t supported = 0, version = 0, flags = 0;
+    rm_host_capability_query((uint32_t)id, &supported, &version, &flags);
+    lua_pushinteger(L, (lua_Integer)(supported ? flags : 0));
+    return 1;
+}
+
+static int l_stage(lua_State *L) {
+    const char *s = stage_name(rm_host_stage());
+    lua_pushstring(L, s);
+    return 1;
+}
+
+static int l_mod_ready(lua_State *L) {
+    RmMod *m = lua_mod(L);
+    const char *id = luaL_checkstring(L, 1);
+    (void)m;
+    lua_pushboolean(L, rm_host_mod_ready(id) ? 1 : 0);
+    return 1;
+}
+
+static int l_mod_state(lua_State *L) {
+    const char *id = luaL_checkstring(L, 1);
+    int state = RM_MOD_STATE_ABSENT, stage = 0;
+    if (rm_host_mod_state(id, &state, &stage, NULL, 0) != 0) state = RM_MOD_STATE_ABSENT;
+    lua_pushstring(L, mod_state_name(state));
+    return 1;
+}
+
+// rm.on_stage("setup"|"ready"|"shutdown", fn) -> handle | nil, err. Only during mod init/loading; the host
+// owns the registry reference until the stage fires or the hook is removed/rolled back.
+static int l_on_stage(lua_State *L) {
+    RmMod *m = lua_mod(L);
+    if (!m) return api_err(L, "on_stage: mod not initialized");
+    if (m->active || m->failed || m->rollback_done) return api_err(L, "on_stage: only during mod init");
+    const char *name = lua_type(L, 1) == LUA_TSTRING ? lua_tostring(L, 1) : NULL;
+    int stage = -1;
+    if (name && !strcmp(name, "setup")) stage = RM_STAGE_SETUP;
+    else if (name && !strcmp(name, "ready")) stage = RM_STAGE_READY;
+    else if (name && !strcmp(name, "shutdown")) stage = RM_STAGE_SHUTDOWN;
+    if (stage < 0) return api_err(L, "on_stage: stage must be 'setup', 'ready' or 'shutdown'");
+    if (lua_type(L, 2) != LUA_TFUNCTION) return api_err(L, "on_stage: callback function required");
+    lua_pushvalue(L, 2);
+    int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    int handle = 0;
+    if (rm_host_stage_hook_add_lua(m, stage, ref, &handle) != 0) {
+        luaL_unref(L, LUA_REGISTRYINDEX, ref);
+        return api_err(L, "%s", rm_host_last_error());
+    }
+    lua_pushinteger(L, (lua_Integer)handle);
+    return 1;
+}
+
+// rm.stage_hook_remove(handle) -> bool. The host releases the Lua registry reference on success.
+static int l_stage_hook_remove(lua_State *L) {
+    RmMod *m = lua_mod(L);
+    lua_Integer handle = 0;
+    if (!m || !arg_int(L, 1, &handle) || handle <= 0 || handle > 0x7fffffffLL) { lua_pushboolean(L, 0); return 1; }
+    lua_pushboolean(L, rm_host_stage_hook_remove_lua(m, (int)handle) == 0 ? 1 : 0);
+    return 1;
+}
+
 // ----------------------------------------------------------------------------- sandbox setup
 
 static void open_libs(lua_State *L, const char *mod_dir) {
@@ -2761,6 +3185,8 @@ static void open_libs(lua_State *L, const char *mod_dir) {
         {"net_recvfrom", l_net_recvfrom},
         {"net_close", l_net_close},
         {"net_resolve", l_net_resolve},
+        {"quest_party", l_quest_party},
+        {"net_ldn_status", l_net_ldn_status},
         {"net_ldn_open", l_net_ldn_open},
         {"net_ldn_send", l_net_ldn_send},
         {"net_ldn_sendto", l_net_ldn_sendto},
@@ -2771,6 +3197,8 @@ static void open_libs(lua_State *L, const char *mod_dir) {
         {"proxy_model", l_proxy_model},
         {"proxy_draw", l_proxy_draw},
         {"proxy_destroy", l_proxy_destroy},
+        {"style_query", l_style_query},
+        {"style_filter", l_style_filter},
         {"hook_remove", l_hook_remove},
         {"event", l_event},
         {"event_remove", l_event_remove},
@@ -2778,6 +3206,10 @@ static void open_libs(lua_State *L, const char *mod_dir) {
         {"call_set_arg", l_call_set_arg},
         {"call_result", l_call_result},
         {"call_set_result", l_call_set_result},
+        {"call_arg_vfp", l_call_arg_vfp},
+        {"call_set_arg_vfp", l_call_set_arg_vfp},
+        {"call_result_vfp", l_call_result_vfp},
+        {"call_set_result_vfp", l_call_set_result_vfp},
         {"call_next", l_call_next},
         {"call_skip", l_call_skip},
         {"guest_read_u32", l_guest_read_u32},
@@ -2790,6 +3222,8 @@ static void open_libs(lua_State *L, const char *mod_dir) {
         {"patch_remove", l_patch_remove},
         {"guest_call", l_guest_call},
         {"call_point", l_call_point},
+        {"guest_call_raw", l_guest_call_raw},
+        {"call_point_raw", l_call_point_raw},
         {"shader_override", l_shader_override},
         {"touch_button_add", l_touch_button_add},
         {"touch_button_set", l_touch_button_set},
@@ -2810,6 +3244,13 @@ static void open_libs(lua_State *L, const char *mod_dir) {
         {"game_base", l_game_base},
         {"mod_loaded", l_mod_loaded},
         {"mod_version", l_mod_version},
+        {"capability", l_capability},
+        {"capability_flags", l_capability_flags},
+        {"stage", l_stage},
+        {"mod_ready", l_mod_ready},
+        {"mod_state", l_mod_state},
+        {"on_stage", l_on_stage},
+        {"stage_hook_remove", l_stage_hook_remove},
         {NULL, NULL},
     };
     // Trust model (user decision): no sandbox. Full Lua/LuaJIT standard libraries, including io/os/debug/
@@ -3096,6 +3537,32 @@ int rm_lua_call_event(RmMod *mod, int fn_ref, const char *name, double dt, char 
         return -1;
     }
     return 0;
+}
+
+// v18 stage hooks: the host calls this once when the stage fires, then releases the registry ref. Errors are
+// contained (pcall + log) and never stop the host; stage hook failures do not disable the mod's hooks/events.
+void rm_lua_stage_hook_invoke(RmMod *mod, int fn_ref, int stage) {
+    RmModLua *p = mod ? (RmModLua *)mod->lua_priv : NULL;
+    if (!p || !p->L || fn_ref < 0) return;
+    lua_State *L = p->L;
+    lua_rawgeti(L, LUA_REGISTRYINDEX, fn_ref);
+    lua_pushstring(L, stage_name(stage));
+    budget_push(mod);
+    int st = lua_pcall(L, 1, 0, 0);
+    budget_pop(mod);
+    if (st != LUA_OK) {
+        const char *msg = lua_tostring(L, -1);
+        char b[360];
+        snprintf(b, sizeof b, "stage hook '%s' error: %.280s", stage_name(stage), msg ? msg : "(error)");
+        rm_host_log(mod, 0, b);
+        lua_pop(L, 1);
+    }
+}
+
+void rm_lua_stage_hook_release(RmMod *mod, int fn_ref) {
+    RmModLua *p = mod ? (RmModLua *)mod->lua_priv : NULL;
+    if (!p || !p->L || fn_ref < 0) return;
+    luaL_unref(p->L, LUA_REGISTRYINDEX, fn_ref);
 }
 
 const char *rm_lua_backend_name(void) { return RM_BACKEND_NAME; }

@@ -171,6 +171,18 @@ static void raw_hook_add_addr(wasm_exec_env_t env, uint64_t *args) {
     free(fn);
     native_raw_set_return(rc);
 }
+static void n_style_query(wasm_exec_env_t env, uint64_t *args) {
+    (void)env; native_raw_return_type(uint32_t, args);
+    native_raw_get_arg(uint32_t, actor, args);
+    native_raw_set_return(rm_host_style_query(actor));
+}
+static void n_style_filter(wasm_exec_env_t env, uint64_t *args) {
+    (void)env; native_raw_return_type(uint32_t, args);
+    native_raw_get_arg(uint32_t, h, args);
+    native_raw_get_arg(uint32_t, id, args);
+    native_raw_get_arg(uint32_t, arg, args);
+    native_raw_set_return((uint32_t)rm_host_style_filter(g_wasm->owner, (int)h, id, arg));
+}
 static void n_hook_remove(wasm_exec_env_t env, uint64_t *args) {
     (void)env; native_raw_return_type(uint32_t, args);
     native_raw_get_arg(uint32_t, h, args);
@@ -235,6 +247,42 @@ static void n_mod_loaded(wasm_exec_env_t env, uint64_t *args) {
     uint32_t rc = id && rm_host_mod_loaded(g_wasm->owner, id) ? 1 : 0;
     free(id);
     native_raw_set_return(rc);
+}
+// v18 query imports: capabilities, lifecycle stage, readiness/state. Unknown/invalid ids answer 0.
+static void n_capability_version(wasm_exec_env_t env, uint64_t *args) {
+    (void)env; native_raw_return_type(uint32_t, args);
+    native_raw_get_arg(uint32_t, cap, args);
+    uint32_t supported = 0, version = 0, flags = 0;
+    rm_host_capability_query(cap, &supported, &version, &flags);
+    native_raw_set_return(supported ? version : 0);
+}
+static void n_capability_flags(wasm_exec_env_t env, uint64_t *args) {
+    (void)env; native_raw_return_type(uint32_t, args);
+    native_raw_get_arg(uint32_t, cap, args);
+    uint32_t supported = 0, version = 0, flags = 0;
+    rm_host_capability_query(cap, &supported, &version, &flags);
+    native_raw_set_return(supported ? flags : 0);
+}
+static void n_stage(wasm_exec_env_t env, uint64_t *args) {
+    (void)env; native_raw_return_type(uint32_t, args);
+    native_raw_set_return((uint32_t)rm_host_stage());
+}
+static void n_mod_ready(wasm_exec_env_t env, uint64_t *args) {
+    (void)env; native_raw_return_type(uint32_t, args);
+    native_raw_get_arg(uint32_t, ip, args); native_raw_get_arg(uint32_t, il, args);
+    char *id = wasm_str(g_wasm, ip, il);
+    uint32_t rc = id && rm_host_mod_ready(id) ? 1 : 0;
+    free(id);
+    native_raw_set_return(rc);
+}
+static void n_mod_state(wasm_exec_env_t env, uint64_t *args) {
+    (void)env; native_raw_return_type(uint32_t, args);
+    native_raw_get_arg(uint32_t, ip, args); native_raw_get_arg(uint32_t, il, args);
+    char *id = wasm_str(g_wasm, ip, il);
+    int state = RM_MOD_STATE_ABSENT, stage = 0;
+    if (id && rm_host_mod_state(id, &state, &stage, NULL, 0) != 0) state = RM_MOD_STATE_ABSENT;
+    free(id);
+    native_raw_set_return((uint32_t)state);
 }
 static void n_point_addr(wasm_exec_env_t env, uint64_t *args) {
     (void)env; native_raw_return_type(uint32_t, args);
@@ -813,6 +861,19 @@ static void n_proxy_destroy(wasm_exec_env_t env, uint64_t *args) {
     native_raw_get_arg(uint32_t, h, args);
     native_raw_set_return((uint32_t)rm_host_proxy_destroy(g_wasm->owner, (int)h));
 }
+static RmWasm *wasm_caller(wasm_exec_env_t env);
+static void *wasm_buffer(RmWasm *w, uint32_t p, size_t n);
+
+static void n_net_ldn_open_bound(wasm_exec_env_t env, uint64_t *args) {
+    native_raw_return_type(int32_t, args);
+    native_raw_get_arg(uint32_t, port, args); native_raw_get_arg(uint32_t, op, args);
+    RmWasm *w = wasm_caller(env);
+    int bound = 0;
+    void *out = wasm_buffer(w, op, sizeof bound);
+    int h = out ? rm_host_net_ldn_open(w->owner, (int)port, &bound) : 0;
+    if (h > 0) memcpy(out, &bound, sizeof bound);
+    native_raw_set_return(h > 0 ? h : -1);
+}
 static void n_net_ldn_open(wasm_exec_env_t env, uint64_t *args) {
     (void)env; native_raw_return_type(uint32_t, args);
     native_raw_get_arg(uint32_t, port, args);
@@ -842,6 +903,27 @@ static void n_net_ldn_recv(wasm_exec_env_t env, uint64_t *args) {
     void *b = wasm_out(bp, bl);
     int n = b ? rm_host_net_ldn_recv(g_wasm->owner, (int)h, b, (int)bl, NULL, 0, NULL) : -2;
     native_raw_set_return((uint32_t)n);
+}
+static int ldn_overlap(uint32_t a, uint32_t an, uint32_t b, uint32_t bn) {
+    return (uint64_t)a + an > b && (uint64_t)b + bn > a;
+}
+static void n_net_ldn_recvfrom(wasm_exec_env_t env, uint64_t *args) {
+    native_raw_return_type(int32_t, args);
+    native_raw_get_arg(uint32_t, h, args); native_raw_get_arg(uint32_t, bp, args); native_raw_get_arg(uint32_t, bl, args);
+    native_raw_get_arg(uint32_t, ip, args); native_raw_get_arg(uint32_t, il, args); native_raw_get_arg(uint32_t, pp, args);
+    native_raw_set_return(-2);
+    // Validate every output before dequeuing. Leave the endpoint untouched on error or an empty queue.
+    RmWasm *w = wasm_caller(env);
+    int port = 0;
+    void *buf = wasm_buffer(w, bp, bl);
+    char *addr = wasm_buffer(w, ip, il);
+    void *out = wasm_buffer(w, pp, sizeof port);
+    if (!buf || !addr || !out || il < 16 || bl > 65535 ||
+        ldn_overlap(bp, bl, ip, il) || ldn_overlap(bp, bl, pp, sizeof port) ||
+        ldn_overlap(ip, il, pp, sizeof port)) return;
+    int n = rm_host_net_ldn_recv(w->owner, (int)h, buf, (int)bl, addr, 16, &port);
+    if (n >= 0) memcpy(out, &port, sizeof port);
+    native_raw_set_return(n);
 }
 static void n_net_ldn_close(wasm_exec_env_t env, uint64_t *args) {
     (void)env; native_raw_return_type(uint32_t, args);
@@ -1127,6 +1209,111 @@ static void n_guest_call8(wasm_exec_env_t env, uint64_t *args) {
     uint32_t out = 0;
     native_raw_set_return(rm_host_guest_call(g_wasm->owner, addr, in, 8, &out) == 0 ? out : (uint32_t)-1);
 }
+// Raw full-frame guest call (rm_guest_call_raw / rm_call_point_raw). Output buffer: 70 words = r0-r3 (0..3),
+// r12 (4), fpscr (5), VFP words s0-s63 (6..69). Inputs: r 4 words, stack stack_words words, v 64 words; pointer
+// arguments are WASM linear-memory addresses and are bounds-checked before use; NULL r/v mean all zeros.
+#define RM_WASM_RAW_OUT_WORDS (6u + RM_GUEST_RAW_VFP_WORDS)
+static void *wasm_buffer(RmWasm *w, uint32_t p, size_t n);
+static int wasm_raw_call(RmWasm *w, uint32_t addr, uint32_t rp, uint32_t sp, uint32_t sw, uint32_t vp,
+                         uint32_t flags, uint32_t op) {
+    if (!w || !w->inst || !w->owner || !op || sw > RM_GUEST_RAW_MAX_STACK_WORDS) return -1;
+    if (sw && !sp) return -1;
+    RmGuestCallRawV1 in;
+    RmGuestResultRawV1 out;
+    memset(&in, 0, sizeof in);
+    memset(&out, 0, sizeof out);
+    in.size = (uint32_t)sizeof in;
+    in.version = RM_GUEST_RAW_VERSION;
+    in.flags = flags;
+    in.addr = addr;
+    in.stack_words = sw;
+    // wasm_buffer() rejects bad optional buffers without setting a pending WAMR exception (unlike
+    // validate_app_addr, which would poison the calling instance after we return -1).
+    if (rp) {
+        const uint32_t *r = wasm_buffer(w, rp, sizeof in.r);
+        if (!r) return -1;
+        memcpy(in.r, r, sizeof in.r);
+    }
+    if (sw) {
+        const uint32_t *s = wasm_buffer(w, sp, (size_t)sw * 4u);
+        if (!s) return -1;
+        in.stack = s;
+    }
+    if (vp) {
+        const uint32_t *v = wasm_buffer(w, vp, sizeof in.v);
+        if (!v) return -1;
+        memcpy(in.v, v, sizeof in.v);
+    }
+    uint32_t *o = wasm_buffer(w, op, RM_WASM_RAW_OUT_WORDS * sizeof(uint32_t));
+    if (!o) return -1;
+    out.size = (uint32_t)sizeof out;
+    out.version = RM_GUEST_RAW_VERSION;
+    if (rm_host_guest_call_raw(w->owner, &in, &out) != 0) return -1;
+    for (int i = 0; i < 4; i++) o[i] = out.r[i];
+    o[4] = out.r12;
+    o[5] = out.fpscr;
+    memcpy(o + 6, out.v, sizeof out.v);
+    return 0;
+}
+static void n_guest_call_raw(wasm_exec_env_t env, uint64_t *args) {
+    (void)env; native_raw_return_type(uint32_t, args);
+    native_raw_get_arg(uint32_t, addr, args);
+    native_raw_get_arg(uint32_t, rp, args);
+    native_raw_get_arg(uint32_t, sp, args);
+    native_raw_get_arg(uint32_t, sw, args);
+    native_raw_get_arg(uint32_t, vp, args);
+    native_raw_get_arg(uint32_t, flags, args);
+    native_raw_get_arg(uint32_t, op, args);
+    native_raw_set_return(wasm_raw_call(g_wasm, addr, rp, sp, sw, vp, flags, op) == 0 ? 0u : (uint32_t)-1);
+}
+static void n_call_point_raw(wasm_exec_env_t env, uint64_t *args) {
+    (void)env; native_raw_return_type(uint32_t, args);
+    native_raw_get_arg(uint32_t, np, args);
+    native_raw_get_arg(uint32_t, nl, args);
+    native_raw_get_arg(uint32_t, rp, args);
+    native_raw_get_arg(uint32_t, sp, args);
+    native_raw_get_arg(uint32_t, sw, args);
+    native_raw_get_arg(uint32_t, vp, args);
+    native_raw_get_arg(uint32_t, flags, args);
+    native_raw_get_arg(uint32_t, op, args);
+    char *name = wasm_str(g_wasm, np, nl);
+    uint32_t addr = name ? rm_host_point_addr(name) : 0;
+    free(name);
+    native_raw_set_return(addr && wasm_raw_call(g_wasm, addr, rp, sp, sw, vp, flags, op) == 0 ? 0u : (uint32_t)-1);
+}
+static void n_call_result_r(wasm_exec_env_t env, uint64_t *args) {
+    (void)env; native_raw_return_type(uint32_t, args);
+    native_raw_get_arg(uint32_t, id, args); native_raw_get_arg(uint32_t, idx, args);
+    uint32_t v = 0;
+    native_raw_set_return(rm_host_wasm_call_result_at(g_wasm->owner, id, (int)idx, &v) == 0 ? v : (uint32_t)-1);
+}
+static void n_call_set_result_r(wasm_exec_env_t env, uint64_t *args) {
+    (void)env; native_raw_return_type(uint32_t, args);
+    native_raw_get_arg(uint32_t, id, args); native_raw_get_arg(uint32_t, idx, args); native_raw_get_arg(uint32_t, val, args);
+    native_raw_set_return(rm_host_wasm_call_set_result_at(g_wasm->owner, id, (int)idx, val) == 0 ? 0u : (uint32_t)-1);
+}
+static void n_call_arg_vfp(wasm_exec_env_t env, uint64_t *args) {
+    (void)env; native_raw_return_type(uint32_t, args);
+    native_raw_get_arg(uint32_t, id, args); native_raw_get_arg(uint32_t, idx, args);
+    uint32_t v = 0;
+    native_raw_set_return(rm_host_wasm_call_arg_vfp(g_wasm->owner, id, (int)idx, &v) == 0 ? v : (uint32_t)-1);
+}
+static void n_call_set_arg_vfp(wasm_exec_env_t env, uint64_t *args) {
+    (void)env; native_raw_return_type(uint32_t, args);
+    native_raw_get_arg(uint32_t, id, args); native_raw_get_arg(uint32_t, idx, args); native_raw_get_arg(uint32_t, val, args);
+    native_raw_set_return(rm_host_wasm_call_set_arg_vfp(g_wasm->owner, id, (int)idx, val) == 0 ? 0u : (uint32_t)-1);
+}
+static void n_call_result_vfp(wasm_exec_env_t env, uint64_t *args) {
+    (void)env; native_raw_return_type(uint32_t, args);
+    native_raw_get_arg(uint32_t, id, args); native_raw_get_arg(uint32_t, idx, args);
+    uint32_t v = 0;
+    native_raw_set_return(rm_host_wasm_call_result_vfp(g_wasm->owner, id, (int)idx, &v) == 0 ? v : (uint32_t)-1);
+}
+static void n_call_set_result_vfp(wasm_exec_env_t env, uint64_t *args) {
+    (void)env; native_raw_return_type(uint32_t, args);
+    native_raw_get_arg(uint32_t, id, args); native_raw_get_arg(uint32_t, idx, args); native_raw_get_arg(uint32_t, val, args);
+    native_raw_set_return(rm_host_wasm_call_set_result_vfp(g_wasm->owner, id, (int)idx, val) == 0 ? 0u : (uint32_t)-1);
+}
 static void n_guest_alloc(wasm_exec_env_t env, uint64_t *args) {
     (void)env; native_raw_return_type(uint32_t, args);
     native_raw_get_arg(uint32_t, size, args);
@@ -1254,6 +1441,34 @@ static void *wasm_buffer(RmWasm *w, uint32_t p, size_t n) {
     if (!w || !p || !n || !wasm_runtime_get_app_addr_range(w->inst, p, NULL, &end) ||
         (uint64_t)p + n > end) return NULL;
     return wasm_runtime_addr_app_to_native(w->inst, p);
+}
+
+static void n_quest_party_v1(wasm_exec_env_t env, uint64_t *args) {
+    native_raw_return_type(int32_t, args);
+    native_raw_get_arg(uint32_t, ptr, args);
+    native_raw_set_return(-1);
+    RmWasm *w = wasm_caller(env);
+    RmQuestPartyV1 party;
+    void *out = (ptr & 3) ? NULL : wasm_buffer(w, ptr, sizeof party);
+    if (!out) return;
+    memcpy(&party.size, out, sizeof party.size);
+    int rc = rm_host_quest_party(w->owner, &party);
+    if (rc == 0) memcpy(out, &party, sizeof party);
+    native_raw_set_return(rc);
+}
+
+static void n_net_ldn_status_v1(wasm_exec_env_t env, uint64_t *args) {
+    native_raw_return_type(int32_t, args);
+    native_raw_get_arg(uint32_t, ptr, args);
+    native_raw_set_return(-1);
+    RmWasm *w = wasm_caller(env);
+    RmNetLdnStatusV1 s;
+    void *out = (ptr & 3) ? NULL : wasm_buffer(w, ptr, sizeof s);
+    if (!out) return;
+    memcpy(&s.size, out, sizeof s.size);
+    if (rm_host_net_ldn_status(w->owner, &s)) return;
+    memcpy(out, &s, sizeof s);
+    native_raw_set_return(0);
 }
 
 static void n_registration_error_v1(wasm_exec_env_t env, uint64_t *args) {
@@ -2031,10 +2246,14 @@ static NativeSymbol g_rm_natives[] = {
     {"rm_net_close", (void *)n_net_close, NULL, NULL},
     {"rm_net_resolve", (void *)n_net_resolve, NULL, NULL},
     {"rm_net_ldn_open", (void *)n_net_ldn_open, NULL, NULL},
+    {"rm_net_ldn_open_bound", (void *)n_net_ldn_open_bound, "(ii)i", NULL},
     {"rm_net_ldn_send", (void *)n_net_ldn_send, NULL, NULL},
     {"rm_net_ldn_sendto", (void *)n_net_ldn_sendto, NULL, NULL},
     {"rm_net_ldn_recv", (void *)n_net_ldn_recv, NULL, NULL},
+    {"rm_net_ldn_recvfrom", (void *)n_net_ldn_recvfrom, "(iiiiii)i", NULL},
     {"rm_net_ldn_close", (void *)n_net_ldn_close, NULL, NULL},
+    {"rm_quest_party_v1", (void *)n_quest_party_v1, "(i)i", NULL},
+    {"rm_net_ldn_status_v1", (void *)n_net_ldn_status_v1, "(i)i", NULL},
     {"rm_proxy_create", (void *)n_proxy_create, NULL, NULL},
     {"rm_proxy_ready", (void *)n_proxy_ready, NULL, NULL},
     {"rm_proxy_model", (void *)n_proxy_model, NULL, NULL},
@@ -2140,6 +2359,8 @@ static NativeSymbol g_rm_natives[] = {
     {"rm_config_get_float", (void *)n_config_get_float, NULL, NULL},
     {"rm_hook_add", (void *)n_hook_add, NULL, NULL},
     {"rm_hook_add_addr", (void *)n_hook_add_addr, NULL, NULL},
+    {"rm_style_query_v1", (void *)n_style_query, "(i)i", NULL},
+    {"rm_style_filter_v1", (void *)n_style_filter, "(iii)i", NULL},
     {"rm_hook_remove", (void *)n_hook_remove, NULL, NULL},
     {"rm_event_add", (void *)n_event_add, NULL, NULL},
     {"rm_event_remove", (void *)n_event_remove, NULL, NULL},
@@ -2151,10 +2372,18 @@ static NativeSymbol g_rm_natives[] = {
     {"rm_call_set_arg", (void *)n_call_set_arg, NULL, NULL},
     {"rm_call_result", (void *)n_call_result, NULL, NULL},
     {"rm_call_set_result", (void *)n_call_set_result, NULL, NULL},
+    {"rm_call_result_r", (void *)n_call_result_r, NULL, NULL},
+    {"rm_call_set_result_r", (void *)n_call_set_result_r, NULL, NULL},
+    {"rm_call_arg_vfp", (void *)n_call_arg_vfp, NULL, NULL},
+    {"rm_call_set_arg_vfp", (void *)n_call_set_arg_vfp, NULL, NULL},
+    {"rm_call_result_vfp", (void *)n_call_result_vfp, NULL, NULL},
+    {"rm_call_set_result_vfp", (void *)n_call_set_result_vfp, NULL, NULL},
     {"rm_call_next", (void *)n_call_next, NULL, NULL},
     {"rm_call_skip", (void *)n_call_skip, NULL, NULL},
     {"rm_guest_call", (void *)n_guest_call, NULL, NULL},
     {"rm_guest_call8", (void *)n_guest_call8, NULL, NULL},
+    {"rm_guest_call_raw", (void *)n_guest_call_raw, NULL, NULL},
+    {"rm_call_point_raw", (void *)n_call_point_raw, NULL, NULL},
     {"rm_guest_call_fp", (void *)n_guest_call_fp, NULL, NULL},
     {"rm_hit_detail_v1", (void *)n_hit_detail_v1, "(ii)i", NULL},
     {"rm_hit_context", (void *)n_hit_context, NULL, NULL},
@@ -2165,6 +2394,11 @@ static NativeSymbol g_rm_natives[] = {
     {"rm_game_base", (void *)n_game_base, NULL, NULL},
     {"rm_mod_version", (void *)n_mod_version, NULL, NULL},
     {"rm_mod_loaded", (void *)n_mod_loaded, NULL, NULL},
+    {"rm_capability_version", (void *)n_capability_version, "(i)i", NULL},
+    {"rm_capability_flags", (void *)n_capability_flags, "(i)i", NULL},
+    {"rm_stage", (void *)n_stage, "()i", NULL},
+    {"rm_mod_ready", (void *)n_mod_ready, "(ii)i", NULL},
+    {"rm_mod_state", (void *)n_mod_state, "(ii)i", NULL},
     {"rm_point_addr", (void *)n_point_addr, NULL, NULL},
 };
 

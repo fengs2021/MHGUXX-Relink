@@ -5,6 +5,37 @@ fork of the original MHGU Recomp project (MHGU-Xth 0.2.6). Both the host of an o
 joining it can be in any of this project's network modes; the admission protocol rides in ordinary virtual UDP
 packets, so it needs no new transport.
 
+## Relationship to Late Join (merged feature)
+
+The fork also carries the upstream **Late Join** feature (`runtime/hle/latejoin.c`, `[Multiplayer] LateJoin`),
+which reopens the native Quest Board entry and lets a newcomer enter through the normal gate/start handshake.
+It is the primary path: it syncs quest state (faints, objectives, monsters, boxes, stage), works after the quest's
+host has departed, and has an emulator plugin for crossplay.
+
+XTH mid-join is the **fallback** for cases where Late Join is not open (for example, a hunter in the quest has
+Late Join off) while the host is still present. The two now form one player-facing feature:
+
+- **F1 → Network → Joining ongoing quests** has one master switch, **Allow joining ongoing quests**. Toggling it
+  writes both legacy keys (`[Multiplayer] LateJoin` and `AllowLiveJoin`): Off disables both paths; On enables both.
+  The legacy keys are still read so existing configuration files keep working, but at run time both keys must be On
+  (either key Off disables the merged feature).
+- **Join an ongoing quest** (F1) routes automatically. If another hunter's quest is open for Late Join, it shows a
+  `Late Join: Open` notice and directs the player to the Quest Board; it does not start the XTH admission. Otherwise
+  it starts the XTH sidecar fallback.
+
+The fallback also fills the main gap of the XTH path: after its sidecar admission commits, the host's Late Join
+state exchange (`QuestInfo`, `BoxInfo`, `StageInfo` over `F_AUX 0xED`) is enabled for the XTH peer even when
+Late Join is closed for that quest (for example another hunter has it off; the merged switch itself is On). The
+newcomer therefore gets the faints, free faint, objectives, later monster arrivals,
+supply/delivery box state, stage damage/Dragonator state and original hunter count; XTH's own admission still
+supplies the task, actor staging and initial monster HP. Host departure remains a Late Join-only case (the XTH
+sidecar needs the host's game to accept), and the XTH fallback is not used by emulator clients (the Late Join
+Forge plugin is the crossplay path).
+
+The wire protocols remain separate for compatibility with upstream Late Join and its emulator plugin; the
+integration is in the shared F1 feature, routing and the state exchange. No live multi-instance test of the
+combined path was possible in this change.
+
 ## Credit and license
 
 The live-join implementation is XTH's work, used here under the project's **MulanPSL-2.0** license with the
@@ -153,10 +184,13 @@ transport GUID before acting. `quest_join_trial.c` keeps XTH's retired pre-admis
   resident modules are used directly; a missing class module is requested asynchronously, and weapon class 5
   and classes above 15 are refused (`ja_resident_class` / `lj_prepare_peer_module`). Cross-class module
   loading is not enabled.
-- **No checkpoint/world snapshot replay:** this is an admission and actor-placement protocol, not a full
-  world-state restore. The joiner loads the host's task locally, reuses the host's initial monster rows to
-  seed living monster HP once, keeps the host's monster AI/positions from being overwritten, and uses the
-  native map/HUD. Quest progress, item usage, part breaks and other events already past are not replayed.
+- **State replay:** this is still an admission and actor-placement protocol, not a checkpoint restore. The
+  joiner loads the host's task locally, reuses the host's initial monster rows to seed living monster HP
+  once, keeps the host's monster AI/positions from being overwritten, and uses the native map/HUD. Through
+  the merged Late Join state exchange it now also applies the host's faints/free faint, objective progress,
+  later monster arrivals, supply/delivery boxes, stage damage and Dragonator state, and the original hunter
+  count. Other past events (for example carved items, per-player equipment state and unrelated world events)
+  are not replayed.
 - **Quarantine:** while the joining player's game loads the host's task locally, its native protocol is
   isolated (send gate in `ldn_send()`, receive gate in `vsock_deliver()`/`do_recv()`) and only the sidecar
   keeps talking. It is released at commit/active; before that, a failure leaves the state for the town

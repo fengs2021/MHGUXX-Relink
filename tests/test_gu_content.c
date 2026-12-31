@@ -32,8 +32,12 @@ static unsigned gather_hooks, ground_hooks;
 static unsigned enemy_updates, enemy_destroys, reward_hooks;
 static uint32_t update_enemy, destroy_enemy, request_action, update_original, destroy_original, request_original;
 static unsigned observed[RM_HOOK_HIT_ACCEPTED + 1];
-enum { CREDIT, RATE, ACCUMULATE, REACT, LOOK, CONTACT, RECV_ACTION, RECV_SNAPSHOT, INIT_ACTOR, SEND_ACTION, ALLOC_NODE, RESET_NODE, EMC_EXEC, QUEUE_DAMAGE, SETTLE, PHASES };
-static const uint32_t phases[PHASES] = {0x9dd40, 0xc0528, 0x9a34c, 0x9a828, 0xa79f8, 0x178b00, 0xcc154, 0x1f51f4, 0x6fb14, 0x1eb1e8, 0x31b6e0, 0x3186d4, 0x82f80, 0x9d6f8, 0x97ddc};
+enum { CREDIT, RATE, ACCUMULATE, REACT, LOOK, CONTACT, RECV_ACTION, RECV_SNAPSHOT, INIT_ACTOR, SEND_ACTION,
+       ALLOC_NODE, RESET_NODE, EMC_EXEC, QUEUE_DAMAGE, SETTLE, TOWN_WALK, TOWN_CHANGE, TOWN_ENTER, ARC_PATH, PHASES };
+static const uint32_t phases[PHASES] = {
+    0x9dd40, 0xc0528, 0x9a34c, 0x9a828, 0xa79f8, 0x178b00, 0xcc154, 0x1f51f4, 0x6fb14, 0x1eb1e8,
+    0x31b6e0, 0x3186d4, 0x82f80, 0x9d6f8, 0x97ddc, 0x6bd0fc, 0x6bdfd0, 0x6bcae8, 0x15339c
+};
 static uint32_t handler[PHASES], phase_original[PHASES], chosen_group, selected_ai, ai_before, ai_after;
 static unsigned requests, paints, schedules, scoped_requests, direct_packets, pose_packets;
 static bool bad_reply;
@@ -48,6 +52,10 @@ static int count, hooks, prev, continued, weapons, levels;
 static bool full, mixed, shared, invalid;
 static int descriptors, scans;
 static uint32_t stage, behavior;
+static uint32_t art_count, art_previous, save_update, save_previous, style_registry;
+static uint32_t style_motion;
+static bool bind_motion;
+static unsigned count_calls, equipped_arts;
 bool forge_has_legacy_sdk(void) { return mixed; }
 void forge_use_builtin_sdk(void) { assert(mixed && !shared && stage && hooks); shared = true; }
 static Cpu args;
@@ -91,6 +99,8 @@ bool fnhook_set(uint32_t a, uint32_t to) {
     if (to && a == MAIN_BASE + 0xadb3c) { ++enemy_updates; update_enemy = to; }
     if (to && a == MAIN_BASE + 0xc9d98) { ++enemy_destroys; destroy_enemy = to; }
     for (int i=0; i<PHASES; ++i) if (a == MAIN_BASE + phases[i]) handler[i] = to;
+    if (a == MAIN_BASE + 0xe79e8) art_count = to;
+    if (a == MAIN_BASE + 0x3e6434) save_update = to;
     if (a == MAIN_BASE + 0x76154) request_action = to;
     if (to && a == MAIN_BASE + 0x3a3874) { ++reward_hooks; reward_lookup = to; }
     if (a == MAIN_BASE + 0x9d8b4) queue_hit = to;
@@ -107,6 +117,8 @@ bool fnhook_add_trampoline(uint32_t slot, uint32_t target, bool original) {
     if (target == MAIN_BASE + 0xadb3c) update_original = slot;
     if (target == MAIN_BASE + 0xc9d98) destroy_original = slot;
     for (int i=0; i<PHASES; ++i) if (target == MAIN_BASE + phases[i]) phase_original[i] = slot;
+    if (target == MAIN_BASE + 0xe79e8) art_previous = slot;
+    if (target == MAIN_BASE + 0x3e6434) save_previous = slot;
     if (target == MAIN_BASE + 0x76154) request_original = slot;
     if (target == MAIN_BASE + 0x9d8b4) hit_original = slot;
     if (target == MAIN_BASE + 0x81b2c) capture_original = slot;
@@ -210,6 +222,14 @@ static void sweep_floor(Cpu *c) {
 }
 void rt_dispatch(Cpu *c) {
     if (interp_owns(c->pc)) interp_run(c);
+    else if (c->pc == MAIN_BASE + 0x6bff98 || c->pc == MAIN_BASE + 0x5088e0) c->r[0] = 1;
+    else if (c->pc == MAIN_BASE + 0x50adfc) { assert(c->r[1] == 10); c->r[0] = 1; }
+    else if (c->pc == MAIN_BASE + 0x7c8ce0) { // capture the unprefixed ARC path
+        assert(!strcmp(G2H(c->r[1]), "%s"));
+        ST32(c->r[0], c->r[2]);
+    }
+    else if (c->pc && c->pc == art_previous) { ++count_calls; c->r[0] = equipped_arts; }
+    else if (c->pc && c->pc == save_previous) { ST32(c->r[0]+60, 17); c->r[0] = 1; }
     else if (c->pc == phase_original[QUEUE_DAMAGE]) { queued+=c->r[2]; c->r[0]=c->r[2]; }
     else if (c->pc == phase_original[SETTLE]) {
         const uint32_t hp=LD32(c->r[0]+5160)+880;
@@ -281,6 +301,15 @@ void rt_dispatch(Cpu *c) {
     else if (c->pc == MAIN_BASE + 0x1000) ST32(LD32(c->r[0]+5160)+23864, 4);
     else if (c->pc == MAIN_BASE + 0x1004) c->r[0] = aux+1600;
     else if (c->pc == MAIN_BASE + 0x1008) c->r[0] = aux+1700;
+    else if (c->pc == MAIN_BASE + 0x100c) {
+        assert(c->r[1] == MAIN_BASE+0x2125210 && c->r[3] == 1);
+        assert(!strcmp(G2H(c->r[2]), "player\\mot\\h"));
+        c->r[0] = aux+1700;
+    }
+    else if (c->pc == MAIN_BASE + 0x957400) {
+        assert(c->r[0] == aux+2048 && c->r[1] == aux+1700 && c->r[2] == 15);
+        if (bind_motion) ST32(c->r[0]+3844+4*c->r[2], c->r[1]);
+    }
     else if (c->pc == MAIN_BASE + 0x7dc2c) {
         if (c->r[3] == 1) { c->r[0] = 0; return; } // GU refuses a replacement without closing the old hit.
         assert(c->r[1] == 1 && c->r[2] == 0 && c->r[3] == (opened ? 0x802 : 5));
@@ -310,6 +339,9 @@ void rt_dispatch(Cpu *c) {
     else if (c->pc == update_original || c->pc == destroy_original) c->r[0] = 0;
     else if (c->pc == request_original) { chosen_group = c->r[1]; c->r[0] = c->r[2]; }
     else if (c->pc == MAIN_BASE + 0xc0908) ++paints;
+    else if (c->pc == MAIN_BASE + 0xb49e54 && c->r[0] == aux+1700) {
+        if (c->r[1] != 127 && c->r[1] != 255) c->r[0] = 0;
+    }
     else if (c->pc == MAIN_BASE + 0xb49e54) assert(c->r[1] == 1 || c->r[1] == 2); // one stub motion per bank
     else if (c->pc == MAIN_BASE + 0x7e084 || c->pc == MAIN_BASE + 0xaff40 || c->pc == MAIN_BASE + 0xb0870) c->r[0] = 1;
     else if (c->pc == MAIN_BASE + 0x227b3c) assert(c->r[1] == 68);
@@ -377,6 +409,10 @@ void rt_dispatch(Cpu *c) {
         assert(mixed && !full && hooks && !shared);
         ST32(storage+4, name);
         assert(LD32(storage+36) != 0);
+        if (!strcmp(G2H(name), "mhgu::StyleRegistryV4")) {
+            assert(!style_registry && LD32(storage+32) == 0x34475253); // SRG4
+            style_registry = LD32(storage+36);
+        }
         if (!strcmp(G2H(name), "mhgu::Stage")) {
             assert(!stage && LD32(storage+32) == 0x32475453); // STG2
             stage = LD32(storage+36);
@@ -409,6 +445,11 @@ void guest_call(Cpu *c, uint32_t pc) {
 }
 // Guest serde, species preflight and factory setup run against synthetic actors and motion data.
 static uint32_t test_owner;
+static const char *town_owner = "one";
+int rm_host_town_key(const char *local, uint32_t len, char key[96], bool npc) {
+    if (npc || len != 4 || memcmp(local, "port", len)) return 0;
+    return snprintf(key, 96, "%s/port", town_owner);
+}
 uint32_t rm_monster_batch_owner(void) { return test_owner; }
 uint32_t rm_monster_think(uint32_t owner, const RmMonsterViewV2 *view, RmMonsterControlV2 *out) {
     assert(owner == 7 && view->base.instance == 9 && view->base.species == 180);
@@ -1640,8 +1681,51 @@ static uint32_t style_draw(unsigned op, const void *data, unsigned n, uint32_t v
     return 0;
 }
 static const void *style_source;
+static unsigned noted_banks, noted_style, noted_stock;
+void rm_host_content_note(uint32_t kind, uint32_t id, const char *bank, size_t len) {
+    if (kind == 7) {
+        assert(id == 59273 && len == 12 && bank && !memcmp(bank, "player\\mot\\", 11));
+        assert(bank[11] == 'a' + noted_banks);
+        ++noted_banks;
+    } else {
+        assert(!bank && !len);
+        if (kind == 1 && id == 59273) ++noted_style;
+        if (kind == 1 && id == 60003) ++noted_stock;
+    }
+}
 static uint32_t style_len, loaded[2];
 const void *rm_style_batch(uint32_t *bytes) { *bytes = style_len; return style_source; }
+static void style_bank_batches(Cpu *c, uint32_t (*send)(Cpu *, const char *, uint32_t)) {
+    // init stores the API pointer at BSS +104 and returns true. No other callbacks run.
+    static const uint32_t probe[] = {
+        0x31534d52, 28, 72, 108, 0xe58f0050, 0xe3a00001, 0xe12fff1e,
+        59273, 7, 0, 16, 24, 24, 24, 0, 0, 0, 0,
+        40, 23, 44, 23, 48, 23, 52, 23,
+    };
+    style_source = probe;
+    style_len = sizeof probe;
+#define LMT(name) "\"player\\\\mot\\\\" name "\""
+#define EIGHT_LMTS LMT("a") "," LMT("b") "," LMT("c") "," LMT("d") "," LMT("e") "," LMT("f") "," LMT("g") "," LMT("h")
+    static const char *const cases[] = {
+        "null", "[]", "[42]", "[\"other\"]", "[" LMT("../x") "]", "[" LMT("x.lmt") "]",
+        "[" LMT("a") "," LMT("a") "]", "[" EIGHT_LMTS "," LMT("i") "]", "[" EIGHT_LMTS "]",
+    };
+#undef EIGHT_LMTS
+#undef LMT
+    for (unsigned i = 0; i < sizeof cases / sizeof *cases; ++i) {
+        char json[512];
+        int len = snprintf(json, sizeof json, "{\"id\":59273,\"weapon\":7,\"name\":\"Banks\","
+                           "\"details\":\"\",\"art_slots\":1,\"motion_banks\":%s}", cases[i]);
+        assert(len > 0 && (size_t)len < sizeof json);
+        assert(send(c, json, len) == (i + 1 == sizeof cases / sizeof *cases ? 0 : 2));
+    }
+    assert(noted_style == 1 && noted_banks == 8);
+    uint32_t api = LD32(last_hle+104);
+    assert(api && interp_owns(LD32(api)));
+    style_motion = LD32(api+20);
+    assert(interp_owns(style_motion));
+    assert(invoke(c, style_motion, 0, 59273, 7, 127, 0) == UINT32_MAX);
+}
 static void style_batches(Cpu *c, uint32_t (*send)(Cpu *, const char *, uint32_t)) {
     uint32_t code[sizeof style_code / sizeof *style_code];
     memcpy(code, style_code, sizeof code);
@@ -1689,6 +1773,7 @@ static void style_batches(Cpu *c, uint32_t (*send)(Cpu *, const char *, uint32_t
     code[10] = 59272;
     assert(!send(c, other, sizeof other - 1));
     loaded[1] = last_hle;
+    style_bank_batches(c, send);
     style_source = NULL;
     style_len = 0;
 }
@@ -1722,6 +1807,11 @@ void runtime_mods_content_drain(Cpu *c, uint32_t (*send)(Cpu *, const char *, ui
         return;
     }
     style_batches(c, send);  // no ordinary batch required to bootstrap styles
+    static const char no_arts[] =
+        "{\"styles\":[{\"id\":60003,\"weapon\":10,\"name\":\"No Arts\",\"details\":\"\","
+        "\"controller\":\"stock\",\"art_slots\":0}]}";
+    assert(!send(c, no_arts, sizeof no_arts - 1));
+    assert(noted_stock == 1);
     assert(send(c, batch, (uint32_t)n) == 0);
     assert(LD32(RANGE) == 0xe51ff004u && interp_owns(LD32(RANGE+4)));
     assert(send(c, batch, (uint32_t)n) == 2);
@@ -1746,6 +1836,21 @@ void runtime_mods_content_drain(Cpu *c, uint32_t (*send)(Cpu *, const char *, ui
         "{\"quest_id\":12000407,\"category\":\"hub\",\"star\":3,\"group\":[1,0,0]},"
         "{\"quest_id\":12000408,\"category\":\"village\",\"star\":1,\"group\":[1,0,0]}]}";
     assert(send(c, duplicate, sizeof duplicate - 1) == 2);
+    // Town names are private to their submitting owner. No partial rows on rejection.
+    const char town[] = "{\"towns\":[{\"key\":\"port\",\"name\":\"Port\",\"carrier\":1}]}";
+    const char duplicate_town[] = "{\"towns\":[{\"key\":\"port\",\"name\":\"First\",\"carrier\":1},"
+                                  "{\"key\":\"port\",\"name\":\"Second\",\"carrier\":3}]}";
+    const char bad_carrier[] = "{\"towns\":[{\"key\":\"port\",\"name\":\"Bad\",\"carrier\":5}]}";
+    const char missing[] = "{\"towns\":[{\"key\":\"port\",\"name\":\"Bad\",\"carrier\":1,\"npc\":true}]}";
+    int before_towns = hooks;
+    assert(send(c, duplicate_town, sizeof duplicate_town - 1) == 2);
+    assert(send(c, bad_carrier, sizeof bad_carrier - 1) == 2);
+    assert(send(c, missing, sizeof missing - 1) == 2 && hooks == before_towns);
+    assert(!send(c, town, sizeof town - 1) && hooks > before_towns);
+    int after_towns = hooks;
+    assert(send(c, town, sizeof town - 1) == 2);
+    town_owner = "two";
+    assert(!send(c, town, sizeof town - 1) && hooks == after_towns);
     // An actual GU batch crossing both the previous count and byte limits.
     int size = sprintf(batch, "{\"resources\":[");
     for (unsigned i=0; i<513; ++i) {
@@ -1781,6 +1886,187 @@ static void test_interp_ranges(void) {
     for (uint32_t p = b; p < b + 0x210; p++) assert(interp_owns(p));
     assert(!interp_owns(b - 1) && !interp_owns(b + 0x210));
 }
+static unsigned counter_query(Cpu cpu, unsigned record, unsigned lr) {
+    unsigned previous = count_calls;
+    cpu.r[0] = record;
+    cpu.r[14] = MAIN_BASE + lr;
+    cpu.pc = art_count;
+    rt_dispatch(&cpu);
+    assert(count_calls == previous + 1);
+    return cpu.r[0];
+}
+
+static void test_style_motion(Cpu *cpu, uint32_t manager, uint32_t actor, uint32_t eq) {
+    const uint32_t vt = aux+0x4000, resources = aux+1024, last = actor+3844+4*15;
+    ST32(manager+28, actor);
+    ST32(actor, vt); ST32(vt+20, MAIN_BASE+0x1070); // uPlayerQuest
+    ST32(actor+240, aux+64);
+    ST32(MAIN_BASE+0x2126a64, resources);
+    ST32(resources, vt); ST32(vt+48, MAIN_BASE+0x100c); ST32(aux+1780, 1);
+    assert(invoke(cpu, style_motion, actor, 59273, 7, 127, 0) == UINT32_MAX); // other style
+    ST8(eq+1236, 7);
+    Cpu saved = *cpu;
+    assert(gu_actor_style(cpu, 0) == 0 && gu_actor_style(cpu, actor+4) == 0);
+    assert(gu_actor_style(cpu, actor) == 59273);
+    ST8(eq+1236, 2);
+    assert(gu_actor_style(cpu, actor) == 0);
+    ST8(eq+1236, 7);
+    assert(!memcmp(cpu, &saved, sizeof saved));
+    assert(invoke(cpu, style_motion, actor+4, 59273, 7, 127, 0) == UINT32_MAX); // off roster
+    assert(invoke(cpu, style_motion, actor, 59273, 8, 127, 0) == UINT32_MAX);
+    assert(invoke(cpu, style_motion, actor, 59273, 7, 128, 0) == UINT32_MAX);
+    assert(invoke(cpu, style_motion, actor, 59273, 7, 127, 0) == UINT32_MAX && !LD32(last));
+    bind_motion = true;
+    assert(invoke(cpu, style_motion, actor, 59273, 7, 127, 0) == 0xf7f && LD32(last) == aux+1700);
+    ST8(eq+1240, 1);
+    assert(invoke(cpu, style_motion, actor, 59273, 7, 127, 0) == 0xfff); // female variant
+    assert(invoke(cpu, style_motion, actor, 59273, 7, 126, 0) == UINT32_MAX); // missing clip
+    ST32(MAIN_BASE+0x2126a64, 0);
+}
+
+// Run the real adapter with the same preference file used by a local hunter.
+// The game still owns both the query result and the three equipment slots.
+static void test_quest_arts(Cpu cpu) {
+    assert(art_count && art_previous && save_update && save_previous && style_registry);
+    // A legacy non-independent style uses zero to inherit the retail capacity.
+    uint32_t passive = HEAP_BASE + 0xe70000;
+    memset(G2H(passive), 0, 256);
+    ST32(passive, 60004);
+    ST32(passive+4, 3);
+    assert(!invoke(&cpu, LD32(style_registry), passive, 0, 0, 0, 0));
+    uint32_t manager = HEAP_BASE + 0xe50000, eq = manager + 124, record = eq + 4;
+    uint32_t save = manager + 0x10000, actor = aux + 2048;
+    ST32(MAIN_BASE + 0x1885b58, manager);
+    ST32(actor + 5060, eq);
+    ST8(actor + 0x13cc, 1);
+    ST8(eq + 1236, 10);
+    ST32(MAIN_BASE + 0x1628430, 2);
+    const uint32_t prompt = 0x77f6f0, pending = 0x7824f4;
+    memcpy(G2H(MAIN_BASE + prompt - 8), (uint32_t[]){0xe2870004, 0xebe5a0bd, 0xe3500000, 0x1a000013}, 16);
+    memcpy(G2H(MAIN_BASE + pending - 8), (uint32_t[]){0xe2850004, 0xebe5953c, 0xe3500000, 0x1a000023}, 16);
+    assert(!counter_query(cpu, record, prompt));  // no character yet
+    FILE *f = sidecar(current, "wb");
+    assert(fputs("{\"version\":2,\"slot\":0,\"data\":{\"weapon_styles\":{"
+                 "\"10\":{\"selected\":60003},\"0\":{\"selected\":60001},\"1\":{\"selected\":61000},"
+                 "\"3\":{\"selected\":60004},\"7\":{\"selected\":59273}}}}", f) >= 0);
+    assert(!fclose(f));
+    ST32(save+56, 1); ST32(save+60, 14);
+    assert(invoke(&cpu, save_update, save, 0, 0, 0, 0) == 1);
+    assert(counter_query(cpu, record, prompt) == 1);
+    assert(counter_query(cpu, record, pending) == 1);
+    assert(!counter_query(cpu, record, 0x4d10b8));  // other count consumer
+    assert(!counter_query(cpu, record+4, prompt));  // not the local loadout
+    assert(!LD32(eq+576) && !LD16(eq+580));
+    equipped_arts = 2;
+    assert(counter_query(cpu, record, pending) == 2);
+    equipped_arts = 0;
+    ST16(eq+578, 1);
+    assert(!counter_query(cpu, record, pending));  // predecessor returned zero for a populated record
+    ST16(eq+578, 0);
+    ST8(manager+40028, 1);
+    assert(!counter_query(cpu, record, prompt));  // Prowler
+    ST8(manager+40028, 0);
+    for (int w = 0; w < 3; ++w) {   // two slots, unavailable style, retail
+        ST8(eq+1236, w);
+        assert(!counter_query(cpu, record, prompt));
+    }
+    ST8(eq+1236, 3);
+    assert(invoke(&cpu, LD32(style_registry+4), 3, 0, 0, 0, 0) == 60004);
+    assert(!counter_query(cpu, record, pending));
+    ST8(eq+1236, 10);
+    ST32(actor+5060, eq+4);
+    assert(!counter_query(cpu, record, prompt)); // temporary equipment
+    ST32(actor+5060, eq);
+    ST8(actor+0x13cc, 5);
+    assert(!counter_query(cpu, record, prompt)); // other hunter
+    ST8(actor+0x13cc, 1);
+    assert(counter_query(cpu, record, prompt) == 1);
+    ST32(MAIN_BASE + prompt, 0);
+    assert(!counter_query(cpu, record, prompt)); // patched caller
+    test_style_motion(&cpu, manager, actor, eq);
+    ST32(MAIN_BASE + 0x1885b58, 0);
+}
+
+// A walkable outdoor village is required even for the same-carrier case. These
+// probes exercise the guest API, with no direct writes to a real game or save.
+static void test_town_guards(Cpu *cpu) {
+    const uint32_t main = HEAP_BASE + 0xe80000, game = main + 0x4000, lobby = game + 0x1000;
+    const uint32_t selector = lobby + 0x1000, area = selector + 0x1000;
+    ST32(MAIN_BASE + 0x2126498, main);
+    ST32(MAIN_BASE + 0x188ca48, game);
+    ST32(MAIN_BASE + 0x18979f0, lobby);
+    ST32(MAIN_BASE + 0x188ae38, selector);
+    ST32(MAIN_BASE + 0x18843f0, area + 0x1000);
+    ST32(main + 14368, 1);
+    ST32(main + 14376, area);
+    ST32(game + 28, 2);
+    ST8(game + 76, 1);
+    ST32(area + 0xb8, 1);
+    RmTownV1 row = {0};
+    assert(gu_town_call(cpu, 0, 0, &row) == -1); // unrelated top of stack
+    ST32(area, MAIN_BASE + 0x17301fc);
+    assert(!gu_town_call(cpu, 0, 0, &row) && !row.slot && row.retail == 1 && !row.key[0]);
+    assert(gu_town_call(cpu, 0, 1, NULL) == -1); // already in retail Bherna
+    assert(gu_town_call(cpu, 0, 8, NULL) == -1);
+    assert(gu_town_call(cpu, 1, 1, NULL) == -1);
+    assert(gu_town_call(cpu, 3, 0, NULL) == -1);
+    online = 1;
+    assert(gu_town_call(cpu, 1, 0, NULL) == -1);
+    online = 0;
+    ST8(game + 77, 1);
+    assert(gu_town_call(cpu, 1, 0, NULL) == -1);
+    ST8(game + 77, 0);
+    ST32(lobby + 920, 13);
+    assert(gu_town_call(cpu, 1, 0, NULL) == -1 && LD32(lobby + 920) == 13);
+    ST32(lobby + 920, 0);
+    ST8(selector + 0xd65, 1);
+    assert(gu_town_call(cpu, 1, 0, NULL) == -1);
+    ST8(selector + 0xd65, 0);
+    ST32(selector + 0xd68, 229);
+    assert(gu_town_call(cpu, 1, 0, NULL) == -1);
+    ST32(selector + 0xd68, 0);
+    assert(!gu_town_call(cpu, 1, 0, NULL) && !LD32(lobby + 920));
+    assert(gu_town_call(cpu, 2, 0, NULL) == -1);
+    // A world-map selection between the request and the next tick has priority.
+    ST32(lobby + 920, 13);
+    invoke(cpu, handler[TOWN_WALK], area, 0, 0, 0, 0);
+    assert(LD32(lobby + 920) == 13 && LD32(area + 0xb8) == 1);
+    ST32(lobby + 920, 0);
+
+    // Start on retail Bherna, enter one/port, return via the original Bherna row.
+    // The physical village stays 1. The route switches only on a committed move.
+    const uint32_t out = area + 0x300;
+    assert(!gu_town_call(cpu, 1, 0, NULL));
+    invoke(cpu, handler[ARC_PATH], 0, out, 63, 1, 0);
+    assert(!LD32(out));
+    for (unsigned step = 0; step < 2; ++step) {
+        if (step) ST32(lobby + 920, 5);
+        invoke(cpu, handler[TOWN_WALK], area, 0, 0, 0, 0);
+        assert(LD32(lobby + 920) == 5 && LD32(area + 0xb8) == 4);
+        assert(gu_town_call(cpu, 0, 0, &row) == -1);
+        ST32(area + 0xcc, 1);
+        ST32(area + 0xc8, 1);
+        invoke(cpu, handler[TOWN_CHANGE], area, 0, 0, 0, 0);
+        ST32(lobby + 920, 0);
+        ST32(area + 0xb8, 1);
+        invoke(cpu, handler[TOWN_ENTER], area, 0, 0, 0, 0);
+        assert(!gu_town_call(cpu, 0, 0, &row) && row.generation == step + 1);
+        assert(row.retail == 1 && row.slot == 1 - step);
+        invoke(cpu, handler[ARC_PATH], 0, out, 63, 2, 0); // unrelated village
+        invoke(cpu, handler[ARC_PATH], 0, out, 63, 1, 1); // home
+        assert(!LD32(out));
+        invoke(cpu, handler[ARC_PATH], 0, out, 63, 1, 0);
+        if (!step) assert(LD32(out) && !strcmp(G2H(LD32(out)), "rtown\\one\\port\\a00"));
+        else assert(!LD32(out));
+        ST32(out, 0);
+    }
+    ST32(MAIN_BASE + 0x2126498, 0);
+    ST32(MAIN_BASE + 0x188ca48, 0);
+    ST32(MAIN_BASE + 0x18979f0, 0);
+    ST32(MAIN_BASE + 0x188ae38, 0);
+    ST32(MAIN_BASE + 0x18843f0, 0);
+}
+
 int main(int argc, char **argv) {
     mixed = argc > 1;
     full = mixed && !strcmp(argv[1], "full");
@@ -1817,9 +2103,23 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 2; ++i) if (loaded[i]) assert(LD32(loaded[i]+136) == 0x44a00000);
     assert(!memcmp(&cpu, &saved, sizeof cpu));
     if (invalid) { assert(!hooks && !prev); return 0; }
+    RmTownV1 town = {.size = sizeof town};
+    if (!full) {
+        assert(!gu_town_call(&cpu, 1, 0, &town) && town.version == 1 && town.slot == 1);
+        assert(town.retail == 1 && !strcmp(town.key, "one/port") && !strcmp(town.name, "Port"));
+        assert(!gu_town_call(&cpu, 2, 0, &town) && !strcmp(town.key, "two/port"));
+    }
+    assert(gu_town_call(&cpu, 3, 0, &town) == -1);
+    assert(gu_town_call(&cpu, 0, 0, &town) == -1);
+    assert(gu_town_call(&cpu, 1, 0, NULL) == -1);
+    if (!full) test_town_guards(&cpu);
+    assert(!memcmp(&cpu, &saved, sizeof cpu));
     if (!full) monster_drive(&cpu);
     if (shared) {
-        if (argc == 3) test_slots(argv[2]);
+        if (argc == 3) {
+            test_slots(argv[2]);
+            test_quest_arts(cpu);
+        }
         // An old SDK client calls the versioned Stage service directly after RM has registered.
         uint32_t reg = HEAP_BASE + 0xeff000;
         ST32(reg, 72 | (3 << 8));

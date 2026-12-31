@@ -329,7 +329,6 @@ int rm_host_net_resolve(const char *host, char *out, int outsz) {
 // rm.net_* above uses the host OS socket stack; this family uses the same virtual network as the game's own
 // nn::socket traffic (LDN/hub/Ryujinx), which is what Forge mods like MHGURecomp-Multiplayer-Visual-Sync use for
 // MSYNC-style broadcast (port 47350, 255.255.255.255). Ops are bound from main.c; headless tests bind a fake table.
-#define RM_LDN_MAX 16
 typedef struct {
     RmMod *owner;
     int fd;
@@ -346,6 +345,41 @@ void rm_net_ldn_bind(const RmNetLdnOps *ops) {
     pthread_mutex_unlock(&g_ldn_mu);
 }
 
+bool rm_ldn_quest_state(unsigned *pending) {
+    pthread_mutex_lock(&g_ldn_mu);
+    RmNetLdnOps ops = g_ldn_ops ? *g_ldn_ops : (RmNetLdnOps){0};
+    pthread_mutex_unlock(&g_ldn_mu);
+    if (!ops.net_up || !ops.net_up()) return false;
+    unsigned mask = 0;
+    if (ops.actor_pending)
+        for (unsigned i = 0; i < 4; i++) if (ops.actor_pending(i)) mask |= 1u << i;
+    *pending = mask;
+    return true;
+}
+
+// Diagnostics only. Keep live owners under the socket lock, never the UI callback.
+// Compare effective ports, including those assigned for open(0).
+int rm_net_ldn_bindings(RmLdnBinding out[RM_LDN_MAX]) {
+    int n = 0;
+    pthread_mutex_lock(&g_ldn_mu);
+    for (int i = 0; i < RM_LDN_MAX; i++) {
+        const RmLdnSock *s = &g_ldn[i];
+        if (!s->active || !s->port) continue;
+        RmLdnBinding *b = &out[n++];
+        *b = (RmLdnBinding){.handle = i + 1, .port = s->port};
+        snprintf(b->owner, sizeof b->owner, "%s", s->owner->id);
+        // Match drop_owner's lock order. Keep the fd from being closed and reused during the copy.
+        if (g_ldn_ops && g_ldn_ops->traffic) b->have_traffic = g_ldn_ops->traffic(s->fd, &b->traffic);
+        for (int j = 0; j < RM_LDN_MAX; j++) {
+            if (j == i || !g_ldn[j].active || g_ldn[j].port != s->port) continue;
+            b->shared = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_ldn_mu);
+    return n;
+}
+
 static int ldn_ip_parse(const char *s, uint32_t *out) {
     if (!s || !*s) return -1;
     if (!strcmp(s, "255.255.255.255")) { *out = 0xFFFFFFFFu; return 0; }
@@ -359,6 +393,30 @@ static void ldn_ip_format(uint32_t ip, char *out, int outsz) {
     if (!out || outsz <= 0) return;
     snprintf(out, (size_t)outsz, "%u.%u.%u.%u", (ip >> 24) & 255, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255);
 }
+
+int rm_host_net_ldn_status(RmMod *m, RmNetLdnStatusV1 *out) {
+    if (!m || !out || out->size != sizeof *out) {
+        rm_host_set_error("net_ldn_status: expected RmNetLdnStatusV1");
+        return -1;
+    }
+    pthread_mutex_lock(&g_ldn_mu);
+    RmNetLdnOps ops = g_ldn_ops ? *g_ldn_ops : (RmNetLdnOps){0};
+    pthread_mutex_unlock(&g_ldn_mu);
+    if (!ops.net_up || !ops.own_ip || !ops.lag_compensation) {
+        rm_host_set_error("net_ldn_status: virtual network status unavailable");
+        return -1;
+    }
+    RmNetLdnStatusV1 status = {.size = sizeof status, .lag_compensation = !!ops.lag_compensation()};
+    // A station may already have an address before joining. Recheck after sampling in case it left.
+    if (ops.net_up()) {
+        uint32_t ip = ops.own_ip();
+        status.connected = ops.net_up();
+        if (status.connected && ip) ldn_ip_format(ip, status.local_ip, sizeof status.local_ip);
+    }
+    *out = status;
+    return 0;
+}
+
 static RmLdnSock *ldn_slot(RmMod *m, int handle) {
     if (!m || handle < 1 || handle > RM_LDN_MAX) return NULL;
     RmLdnSock *s = &g_ldn[handle - 1];

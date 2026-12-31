@@ -42,6 +42,7 @@ struct Batch {
     trait_presets: BTreeMap<String, manifest::EffectPresetJson>,
     quests: Vec<quest::manifest::JsonQuest>,
     maps: Vec<Map>,
+    towns: Vec<crate::town::Manifest>,
     monsters: Vec<Variant>,
     monster_overrides: Vec<crate::species::controller::Override>,
     rewards: Vec<monster_rewards::manifest::JsonRewardRow>,
@@ -451,6 +452,7 @@ fn apply_batch(mut b: Batch, owner: u32, hook_owner: u32) -> Result<(), String> 
         && b.resources.is_empty()
         && b.styles.is_empty()
         && b.maps.is_empty()
+        && b.towns.is_empty()
         && b.monsters.is_empty()
         && b.monster_overrides.is_empty()
     {
@@ -791,22 +793,35 @@ fn apply_batch(mut b: Batch, owner: u32, hook_owner: u32) -> Result<(), String> 
             return Err("duplicate reward or missing species/item".into());
         }
     }
+    let towns = crate::town::prepare(b.towns)?;
     if has_extras {
         equipment::scanner::validate_extras(&equipment)?;
     }
     if has_extras {
         equipment::scanner::commit_extras(&mut equipment)?;
     }
+    // Use the validated, resolved IDs. No references, overrides, item metadata
+    // or player data are carried across this diagnostics-only boundary.
+    use crate::host::{Registration, note, note_style};
+    for it in &items {
+        note(Registration::Item, u32::from(it.data.id));
+    }
+    for q in &quests {
+        note(Registration::Quest, q.quest_id);
+    }
     for row in b.icons {
+        note(Registration::WeaponIcon, u32::from(row.slot));
         let path = Box::leak(row.path.into_boxed_c_str());
         if unsafe { weapon::icon::register(row.slot, path.as_ptr()) } != 0 {
             return Err("icon conflict".into());
         }
     }
     for s in b.styles {
+        note_style(u32::from(s.id), &s.motion_banks);
         s.install()?;
     }
     for m in b.maps {
+        note(Registration::Map, u32::from(m.id));
         StageManager::current()
             .ok_or("no stage manager")?
             .register(
@@ -822,6 +837,7 @@ fn apply_batch(mut b: Batch, owner: u32, hook_owner: u32) -> Result<(), String> 
             .map_err(|e| format!("map {}: {e:?}", m.id))?;
     }
     for m in b.monsters {
+        note(Registration::Species, u32::from(m.id));
         let id = MonsterKind(m.id);
         let paths: Vec<_> = m
             .resources
@@ -963,5 +979,6 @@ fn apply_batch(mut b: Batch, owner: u32, hook_owner: u32) -> Result<(), String> 
             return Err("quest registration failed".into());
         }
     }
+    crate::town::commit(towns);
     Ok(())
 }

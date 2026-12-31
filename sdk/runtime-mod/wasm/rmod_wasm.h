@@ -64,6 +64,9 @@ RM_IMPORT("rm_config_get_text") extern int rm_config_get_text(const char *key, i
 RM_IMPORT("rm_config_get_float") extern double rm_config_get_float(const char *key, int kl);
 RM_IMPORT("rm_hook_add") extern int rm_hook_add(const char *point, int pl, int phase, int priority, const char *fn, int fl, int flags);
 RM_IMPORT("rm_hook_add_addr") extern int rm_hook_add_addr(int addr, int phase, int priority, const char *fn, int fl, int flags);
+// Guest hunter actor -> controlled custom style id, or 0. Filter once during init using entry register 0..3 (0 = success, -1 = error).
+RM_IMPORT("rm_style_query_v1") extern int rm_style_query_v1(unsigned actor);
+RM_IMPORT("rm_style_filter_v1") extern int rm_style_filter_v1(int handle, unsigned style_id, unsigned actor_arg);
 RM_IMPORT("rm_hook_remove") extern int rm_hook_remove(int handle);
 RM_IMPORT("rm_insn_add") extern int rm_insn_add(int addr, int phase, int priority, const char *fn, int fl);
 RM_IMPORT("rm_insn_remove") extern int rm_insn_remove(int handle);
@@ -171,10 +174,23 @@ RM_IMPORT("rm_net_resolve") extern int rm_net_resolve(const char *host, int hl, 
 // LDN virtual-network UDP sockets (rm.net_ldn_*; vsock/LDN, not host OS sockets). open returns handle 1..16 or -1;
 // send/sendto return bytes or negative; recv returns bytes (0 = empty datagram), -1 = none queued, -2 = error.
 RM_IMPORT("rm_net_ldn_open") extern int rm_net_ldn_open(int port);
+// As above, writing the bound port on success. Pass port 0 for an ephemeral port.
+RM_IMPORT("rm_net_ldn_open_bound") extern int rm_net_ldn_open_bound(int port, int *out_port);
 RM_IMPORT("rm_net_ldn_send") extern int rm_net_ldn_send(int handle, const void *data, int len);
 RM_IMPORT("rm_net_ldn_sendto") extern int rm_net_ldn_sendto(int handle, const char *ip, int iplen, int port, const void *data, int len);
 RM_IMPORT("rm_net_ldn_recv") extern int rm_net_ldn_recv(int handle, void *buf, int max);
+// Same results as recv. For n >= 0 also writes the virtual IPv4 string (including NUL) and source port.
+// Pass three separate writable buffers: max = 1..65535, ipsz >= 16, and an int. Bad outputs do not consume a packet.
+RM_IMPORT("rm_net_ldn_recvfrom") extern int rm_net_ldn_recvfrom(int handle, void *buf, int max, char *from_ip, int ipsz, int *from_port);
 RM_IMPORT("rm_net_ldn_close") extern int rm_net_ldn_close(int handle);
+// Include mod_ldn_status.h. Set out->size = sizeof *out. No socket required.
+// 0 on success (including offline), -1 on error (unchanged output).
+struct RmNetLdnStatusV1;
+RM_IMPORT("rm_net_ldn_status_v1") extern int rm_net_ldn_status_v1(struct RmNetLdnStatusV1 *out);
+// Include mod_quest_party.h. On the game thread: 0 snapshot, 1 unavailable,
+// -1 invalid caller/buffer. Only success writes the aligned, size-tagged output.
+struct RmQuestPartyV1;
+RM_IMPORT("rm_quest_party_v1") extern int rm_quest_party_v1(struct RmQuestPartyV1 *out);
 // Proxy model/resource API (rm.proxy_* in Lua / rm_native_proxy_v1 in native). create takes a resource name and an
 // optional packed dependency blob: repeated <u32 LE type><u8 name_len><name bytes> (up to 4 entries). Returns handle
 // 1..8 or -1; ready: 1 ready / 0 pending / -1 failed; model: guest model address (0 if bad); draw uses the ctx from a
@@ -280,10 +296,41 @@ RM_IMPORT("rm_call_arg") extern int rm_call_arg(int call_id, int index);
 RM_IMPORT("rm_call_set_arg") extern int rm_call_set_arg(int call_id, int index, int value);
 RM_IMPORT("rm_call_result") extern int rm_call_result(int call_id);
 RM_IMPORT("rm_call_set_result") extern int rm_call_set_result(int call_id, int value);
+// Extended hook call frame (optional host capability; all return -1 on error / invalid index):
+// index 0..3 = r0-r3; call_arg/call_set_arg also accept entry stack words 4..4099 (mapped-checked).
+// result r0..r3 (call_result_r / call_set_result_r; index 0..3). VFP/SIMD raw words 0..63 (s0-s63 / d0-d31 / q0-q15;
+// little-endian words): call_arg_vfp/call_set_arg_vfp (BEFORE/AROUND before call_next/REPLACE) and
+// call_result_vfp/call_set_result_vfp (AFTER/AROUND after call_next/REPLACE; write before next to supply a result).
+// A host without these imports makes the module fail to load.
+RM_IMPORT("rm_call_result_r") extern int rm_call_result_r(int call_id, int index);
+RM_IMPORT("rm_call_set_result_r") extern int rm_call_set_result_r(int call_id, int index, int value);
+RM_IMPORT("rm_call_arg_vfp") extern int rm_call_arg_vfp(int call_id, int index);
+RM_IMPORT("rm_call_set_arg_vfp") extern int rm_call_set_arg_vfp(int call_id, int index, int value);
+RM_IMPORT("rm_call_result_vfp") extern int rm_call_result_vfp(int call_id, int index);
+RM_IMPORT("rm_call_set_result_vfp") extern int rm_call_set_result_vfp(int call_id, int index, int value);
 RM_IMPORT("rm_call_next") extern int rm_call_next(int call_id);
 RM_IMPORT("rm_call_skip") extern int rm_call_skip(int call_id, int value);
 RM_IMPORT("rm_guest_call") extern int rm_guest_call(int addr, int a0, int a1, int a2, int a3);
 RM_IMPORT("rm_guest_call8") extern int rm_guest_call8(int addr, int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7);
+// Raw full-frame guest call: arbitrary stack words + full 256-byte VFP/SIMD file. r: 4 words r0-r3 (NULL = zeros);
+// stack: stack_words words at SP+0.. (NULL iff stack_words == 0; max 1,048,576 words / 4 MiB); v: 64 raw VFP words
+// (NULL = zeros); flags: bit0 RM_GUEST_RAW_ORIGINAL bypasses all entry hooks (Forge original/replay semantics), other
+// bits 0; out: 70 words = r0-r3 (0..3), r12 (4), fpscr (5), VFP words s0-s63 (6..69); all pointers are WASM memory
+// addresses, bounds-checked before use. rm_call_point_raw resolves a named point and defaults nothing: pass flags=1
+// for replay/original. Both return 0 on success, -1 on error (host last_error has the reason).
+// Unlike Lua frame tables (f/d convenience), WASM passes raw 32-bit words; encode floats/doubles in the module
+// (e.g. by writing float bits into the v array). Maximum stack / VFP limits are the host's.
+#ifndef RM_GUEST_RAW_ORIGINAL
+#define RM_GUEST_RAW_ORIGINAL 1u
+#endif
+#ifndef RM_GUEST_RAW_MAX_STACK_WORDS
+#define RM_GUEST_RAW_MAX_STACK_WORDS 1048576u
+#endif
+RM_IMPORT("rm_guest_call_raw") extern int rm_guest_call_raw(int addr, const unsigned *r, const unsigned *stack,
+                                                            int stack_words, const unsigned *v, int flags, unsigned *out);
+RM_IMPORT("rm_call_point_raw") extern int rm_call_point_raw(const char *name, int name_len, const unsigned *r,
+                                                            const unsigned *stack, int stack_words, const unsigned *v,
+                                                            int flags, unsigned *out);
 // P5: structured hit context for the current game.hit.damage / game.hit.settle / game.monster.apply hook call.
 // `out` points to >=31 x u32 (layout below; 124 bytes; host fills all used words):
 //  0 attacker, 1 attacker_is_player, 2 is_local, 3 target, 4 target_id, 5 part, 6 damage, 7 kind,
@@ -311,6 +358,22 @@ RM_IMPORT("rm_guest_scan") extern int rm_guest_scan(const void *pattern, int ple
 RM_IMPORT("rm_game_base") extern int rm_game_base(void);
 RM_IMPORT("rm_mod_version") extern int rm_mod_version(const char *id, int il, char *out, int out_len);
 RM_IMPORT("rm_mod_loaded") extern int rm_mod_loaded(const char *id, int il);
+// v18 queries (optional host imports; modules that import them require a v18+ host):
+// Capability IDs: 0x0001 lifecycle (v1), 0x0002 environment (v1), 0x0003 content32 (reserved, unsupported),
+// 0x0004 icon16 (reserved, unsupported), 0x0005 render.effects (v1, experimental; only on hosts exporting
+// rm_native_effects_v1), 0x0006 content32.catalog (v1: U28a host-side u32 catalog IDs for the 8 catalog-only
+// content kinds; guest-bound kinds keep u16/u8 ranges).
+// Unknown/unavailable ids return 0. Flags: bit0 = experimental (RM_CAP_FLAG_EXPERIMENTAL).
+RM_IMPORT("rm_capability_version") extern int rm_capability_version(int capability_id);
+RM_IMPORT("rm_capability_flags") extern int rm_capability_flags(int capability_id);
+// Global lifecycle stage: 0 pre_register, 1 register, 2 setup, 3 ready, 4 shutdown (RM_STAGE_* in mod_native.h).
+RM_IMPORT("rm_stage") extern int rm_stage(void);
+// Readiness/state by mod id (ptr,len; unknown/bad id: ready=0, state=0). rm_mod_ready: 1 only when the mod is
+// active and ready for gameplay (stage READY, not failed/rolled back, style hooks and controller ready).
+// rm_mod_state: 0 absent, 1 registering, 2 setup, 3 ready, 4 failed, 5 disabled (RM_MOD_STATE_* in mod_native.h);
+// no failure reason is returned to WASM (use native rm_mod_state_v1 for reason text).
+RM_IMPORT("rm_mod_ready") extern int rm_mod_ready(const char *id, int il);
+RM_IMPORT("rm_mod_state") extern int rm_mod_state(const char *id, int il);
 RM_IMPORT("rm_point_addr") extern int rm_point_addr(const char *name, int nl);
 #define RM_BEFORE 1
 #define RM_AROUND 2

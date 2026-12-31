@@ -16,6 +16,18 @@ ANDROID  := $(filter android,$(PLATFORM))
 OHOS     := $(filter ohos ohos-x86_64,$(PLATFORM))
 ABI      ?= arm64-v8a
 
+# Optional Windows renderer. Keep both objects and executables separate across toggles.
+EFFEKSEER ?= 0
+ifeq ($(EFFEKSEER),1)
+ifneq ($(PLATFORM),windows)
+$(error EFFEKSEER=1 currently requires Windows x64 UCRT64)
+endif
+O ?= obj-efk
+B ?= build-efk
+else ifneq ($(EFFEKSEER),0)
+$(error EFFEKSEER must be 0 or 1)
+endif
+
 GAME     ?= ../mhgu/game
 GEN      ?= generated
 B        ?= $(if $(ANDROID),build-android,$(if $(filter ohos-x86_64,$(PLATFORM)),build-ohos-x86_64,$(if $(OHOS),build-ohos,build)))
@@ -199,13 +211,18 @@ LIB_INC    := $(if $(SDL_DEPS),-I$(SDL3_DIR)/include $(if $(filter linux,$(PLATF
 LIB_STAMPS := $(if $(SDL_DEPS),$(SDL3_DIR)/.built) $(if $(SHADERC_DEPS),$(SHADERC_DIR)/.built) $(if $(ZSTD_DEPS),$(ZSTD_DIR)/.built)
 
 ifeq ($(PLATFORM),windows)
+# Keep linker commas out of make's $(if ...) argument list.
+OPUS_LIBS :=
+ifneq ($(shell pkg-config --exists opus 2>/dev/null && echo y),)
+OPUS_LIBS := -Wl,-Bstatic -lopus -Wl,-Bdynamic
+endif
 EXE      := $(B)/mhguxx-relink.exe
 OSFLAGS  := -D_FILE_OFFSET_BITS=64 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_CRT_RAND_S -D_POSIX_THREAD_SAFE_FUNCTIONS
 GENFLAGS += -D_FILE_OFFSET_BITS=64
 # (the GCC runtime - libstdc++, libgcc, winpthreads - linked in: three DLLs fewer to ship, and their licenses ask no
 # more than their notices then; build/licenses has those)
-LDFLAGS  := -fuse-ld=lld -Wl,--stack,268435456 $(SDL_LIBS) $(AV_LIBS) -lvulkan-1 $(SHADERC_LIBS) -lwinmm -lversion -lole32 -lshell32 -luuid -lws2_32 \
-            -lbcrypt -static-libgcc -static-libstdc++ -Wl,-Bstatic -lwinpthread $(ZSTD_LIBS) -lz -Wl,-Bdynamic \
+LDFLAGS  := -fuse-ld=lld -Wl,--stack,268435456 $(SDL_LIBS) $(AV_LIBS) $(OPUS_LIBS) -lvulkan-1 $(SHADERC_LIBS) -lwinmm -lversion -lole32 -lshell32 -luuid -lws2_32 \
+            -lbcrypt -lwinhttp -static-libgcc -static-libstdc++ -Wl,-Bstatic -lwinpthread $(ZSTD_LIBS) -lz -Wl,-Bdynamic \
             -Wl,--export-all-symbols -Wl,--out-implib,$(O)/mhguxx-relink.dll.a
 GAMELIB  := $(B)/mhgugame.dll
 GAMELIB_LDFLAGS := -shared -fuse-ld=lld -static-libgcc $(O)/mhguxx-relink.dll.a
@@ -225,6 +242,7 @@ include ohos/ohos.mk
 else ifeq ($(PLATFORM),ohos-x86_64)
 include ohos/ohos-x86_64.mk
 else
+OPUS_LIBS := $(if $(shell pkg-config --exists opus 2>/dev/null && echo y),-lopus,)
 EXE      := $(B)/mhguxx-relink
 OSFLAGS  :=
 GENFLAGS += -fPIC
@@ -233,7 +251,7 @@ FFMPEG_CONF += --enable-pic
 # (--exclude-libs: the static libraries linked in - SDL3, shaderc with glslang, FFmpeg - stay inside; only the runtime's
 # own functions are exported, for the game code library. A Vulkan layer or overlay with its own glslang or SDL then
 # doesn't bind to ours, as happened with ImGui: see IMGUIFLAGS.)
-LDFLAGS  := -fuse-ld=lld -rdynamic -Wl,--exclude-libs,ALL $(SDL_LIBS) $(AV_LIBS) -lvulkan $(SHADERC_LIBS) $(ZSTD_LIBS) -lz -lpthread -ldl -lm
+LDFLAGS  := -fuse-ld=lld -rdynamic -Wl,--exclude-libs,ALL $(SDL_LIBS) $(AV_LIBS) $(OPUS_LIBS) -lvulkan $(SHADERC_LIBS) $(ZSTD_LIBS) -lz -lpthread -ldl -lm
 # The programs start with glibc GLIBC_MAX or later (Ubuntu 24.04, Linux Mint 22, Debian 13, SteamOS): calls to the
 # functions newer glibc versions gave a new symbol version go to the old one (runtime/platform/linux_glibc.c), and the
 # link checks that nothing newer is left.
@@ -272,9 +290,12 @@ SHADER_ID := $(shell cat $(SHADER_SRCS) | tr -d '\r' | sha256sum | cut -c1-16)
 # release built before its tag is made.
 VERSION ?= $(shell git describe --tags 2>/dev/null || echo unknown)
 
+RNNOISE_SRC := $(addprefix third_party/rnnoise/src/,denoise.c rnn.c rnn_data.c pitch.c kiss_fft.c celt_lpc.c)
+RNNOISE_OBJ := $(patsubst third_party/rnnoise/src/%.c,$(O)/rnnoise/%.o,$(RNNOISE_SRC))
 RT_OBJ   = $(patsubst runtime/%.c,$(O)/rt/%.o,$(RT_SRC)) $(RYUSRV_OBJ) $(RT_CXX) $(O)/rt/overlay.o $(O)/rt/settings_panel.o $(O)/rt/binding_view.o $(O)/rt/touch_hud.o $(IMGUI_OBJ) \
-           $(O)/updater/sha256.o $(ICON_RES) $(ENET_OBJ)
+           $(O)/updater/sha256.o $(if $(or $(ANDROID),$(OHOS)),,$(O)/updater/http.o $(O)/updater/json.o) $(RNNOISE_OBJ) $(ICON_RES) $(ENET_OBJ)
 # Runtime Mods Lua backend objects/libs (LuaJIT archive on Linux desktop; Lua 5.4 objects everywhere else/fallback)
+RT_OBJ += $(O)/rt/nxinstall.o
 RT_OBJ += $(RM_LUA_OBJS)
 RT_OBJ += $(RM_WASM_OBJS)
 # The Ryujinx LDN server this game can run itself (runtime/net/ryusrv/: C++)
@@ -307,7 +328,7 @@ IMGUIFLAGS := -O2 -g -fvisibility=hidden -DCIMGUI_NO_EXPORT -I$(IMGUI) -I$(IMGUI
 PANEL_OSFLAGS := $(if $(OHOS),$(OSFLAGS),$(if $(filter windows linux,$(PLATFORM)),-DMHGU_CLOUD_PC,))
 # (vendored VulkanMemoryAllocator fallback: -I on a missing dir is ignored, so MSYS2 builds
 # with the system vulkan-memory-allocator package are unaffected)
-RTFLAGS  := -O2 -g -fno-strict-aliasing -Wall -Wno-unused-function -Iruntime -Ithird_party/vk_mem_alloc -Ithird_party/nanosvg -I$(IMGUI) -Ithird_party/enet/include -Ithird_party/sgsr2/src $(OSFLAGS) $(LIB_INC) $(VK_DEFS)
+RTFLAGS  := -O2 -g -fno-strict-aliasing -Wall -Wno-unused-function -Iruntime -Ithird_party/vk_mem_alloc -Ithird_party/nanosvg -I$(IMGUI) -Ithird_party/enet/include -Ithird_party/sgsr2/src -Ithird_party/rnnoise/include -DHAVE_RNNOISE $(OSFLAGS) $(LIB_INC) $(VK_DEFS)
 # FSR 3.1 temporal upscaler (runtime/nvn/vulkan/fsr.c): third_party/fsr-vulkan = AMD FidelityFX SDK 1.1.4's FSR 3.1.4
 # upscaler and 1.1.4 frame interpolation + optical flow (host schedulers, Vulkan backend, their GLSL) + a portable C
 # wrapper, all MIT. No AMD binaries: the shaders are compiled with shaderc from the embedded GLSL when first used
@@ -368,12 +389,93 @@ test-settings: $(LIB_STAMPS)
 	$(CC) $(RTFLAGS) tests/test_settings.c runtime/config.c runtime/log.c runtime/config_store.c runtime/touch_combo.c $(SDL_LIBS) -lm -o $(O)/settings-test/test-settings$(if $(filter windows,$(PLATFORM)),.exe)
 	$(O)/settings-test/test-settings$(if $(filter windows,$(PLATFORM)),.exe) $(O)/settings-test/settings.ini
 
+# Playback and client isolation without game files, a graphics device or an SDK.
+EFFECTS_TEST_CC = $(CC) -std=c11 -O2 -Wall -Wextra -Iruntime -Isdk/runtime-mod
+EFFECTS_TEST_MOD = $(O)/effects/effects-probe$(if $(filter windows,$(PLATFORM)),.dll,.so)
+EFFECTS_CLIENT_TEST = $(EFFECTS_TEST_CC) tests/test_effects_client.c \
+    $(if $(filter windows,$(PLATFORM)),-fuse-ld=lld,-rdynamic -ldl)
+.PHONY: test-effects
+test-effects:
+	@mkdir -p $(O)/effects
+	$(CXX) -std=c++17 -Wall -Wextra -O2 $(if $(filter windows,$(PLATFORM)),-fuse-ld=lld) -Iruntime tests/test_effects.cpp -o $(O)/effects/test-effects$(if $(filter windows,$(PLATFORM)),.exe)
+	$(O)/effects/test-effects$(if $(filter windows,$(PLATFORM)),.exe)
+	$(EFFECTS_TEST_CC) -shared $(if $(filter windows,$(PLATFORM)),-fuse-ld=lld,-fPIC) \
+	    sdk/runtime-mod/examples/effects-probe/main.c -o $(EFFECTS_TEST_MOD)
+	$(EFFECTS_CLIENT_TEST) -o $(O)/effects/client-off$(if $(filter windows,$(PLATFORM)),.exe)
+	$(O)/effects/client-off$(if $(filter windows,$(PLATFORM)),.exe) $(EFFECTS_TEST_MOD)
+	$(EFFECTS_CLIENT_TEST) -DWITH_TEST_EFFECTS -o $(O)/effects/client-on$(if $(filter windows,$(PLATFORM)),.exe)
+	$(O)/effects/client-on$(if $(filter windows,$(PLATFORM)),.exe) $(EFFECTS_TEST_MOD)
+	$(PY) -B tests/test_effects_sdk.py
+
+# Host-only tests for the PR #82 body-attached effects example (no Zig, Vulkan or Windows).
+# `tests/body.c` and the optional Vulkan layer are Windows-only and are not built here.
+.PHONY: test-xianjue-fx
+test-xianjue-fx:
+	@mkdir -p $(O)/xianjue-fx
+	$(CC) -std=c11 -O1 -Wall -Wextra -Werror -Isdk/runtime-mod/examples/xianjue-fx/include sdk/runtime-mod/examples/xianjue-fx/src/xjfx.c sdk/runtime-mod/examples/xianjue-fx/tests/test.c -lm -o $(O)/xianjue-fx/test
+	$(O)/xianjue-fx/test
+	$(CC) -std=c11 -O1 -Wall -Wextra -Werror -Iruntime -Isdk/runtime-mod/examples/xianjue-fx/include -Isdk/runtime-mod/examples/xianjue-fx/examples/relink sdk/runtime-mod/examples/xianjue-fx/src/xjfx.c sdk/runtime-mod/examples/xianjue-fx/tests/relink.c -lm -o $(O)/xianjue-fx/relink
+	$(O)/xianjue-fx/relink
+
+# SDK helper example tests (PR #83 monster attack trace, PR #84 precise roll): fake-host C11 tests, no game files.
+# Also compile the two minimal subscribers as Linux shared objects, mirroring the README build commands.
+.PHONY: test-sdk-helpers
+test-sdk-helpers:
+	@mkdir -p $(O)/sdk-helpers
+	$(CC) -std=c11 -O1 -Wall -Wextra -Werror -Iruntime -Isdk/runtime-mod/lib sdk/runtime-mod/examples/monster-attack-trace/test.c -o $(O)/sdk-helpers/monster-attack-trace-test
+	$(O)/sdk-helpers/monster-attack-trace-test
+	$(CC) -std=c11 -O1 -Wall -Wextra -Werror -Iruntime -Isdk/runtime-mod/lib sdk/runtime-mod/examples/precise-roll/test.c -o $(O)/sdk-helpers/precise-roll-test
+	$(O)/sdk-helpers/precise-roll-test
+	$(CC) -std=c11 -O2 -shared -fPIC -Wall -Wextra -Werror -Iruntime -Isdk/runtime-mod/lib sdk/runtime-mod/examples/monster-attack-trace/trace.c -o $(O)/sdk-helpers/trace.so
+	$(CC) -std=c11 -O2 -shared -fPIC -Wall -Wextra -Werror -Iruntime -Isdk/runtime-mod/lib sdk/runtime-mod/examples/precise-roll/example.c -o $(O)/sdk-helpers/roll.so
+
+# Host-only checks of the B4-min handshake protocol core (runtime/mod_handshake.c): frozen wire format, offline
+# dependency evaluation and peer/answer cache state machine. Pure C99, no runtime harness, no network or game files.
+.PHONY: test-handshake
+test-handshake:
+	@mkdir -p $(O)/settings-test
+	$(CC) -std=c99 -O2 -g -Wall -Wextra -Werror -Iruntime tests/test_handshake.c runtime/mod_handshake.c -o $(O)/settings-test/test-handshake$(if $(filter windows,$(PLATFORM)),.exe)
+	$(O)/settings-test/test-handshake$(if $(filter windows,$(PLATFORM)),.exe)
+
+# Host-only checks of the B4-min handshake host layer (runtime/mod_handshake_host.c on top of runtime/mod_handshake.c):
+# HELLO cadence/switch/offline/change detection, peer table/TTL/self/rate-limit/malformed, report JSON + binding,
+# fake identity/lag/send/log/clock. Pure C99, no OS/network/runtime harness, no game files.
+.PHONY: test-handshake-host
+test-handshake-host:
+	@mkdir -p $(O)/settings-test
+	$(CC) -std=c99 -O2 -g -Wall -Wextra -Werror -Iruntime tests/test_handshake_host.c runtime/mod_handshake_host.c runtime/mod_handshake.c -o $(O)/settings-test/test-handshake-host$(if $(filter windows,$(PLATFORM)),.exe)
+	$(O)/settings-test/test-handshake-host$(if $(filter windows,$(PLATFORM)),.exe)
+
+# Host-only checks of the B4-min handshake dependency model (runtime/mod_handshake_deps.c on top of
+# runtime/mod_handshake.c): online declaration JSON parser, provider snapshot lookup, D/F builders, hit_settlement
+# heuristic/override, answer validation, answer-derived evaluation equivalence and self-check. Pure C99, no OS/game.
+.PHONY: test-handshake-deps
+test-handshake-deps:
+	@mkdir -p $(O)/settings-test
+	$(CC) -std=c99 -O2 -g -Wall -Wextra -Werror -Iruntime tests/test_handshake_deps.c runtime/mod_handshake_deps.c runtime/mod_handshake.c -o $(O)/settings-test/test-handshake-deps$(if $(filter windows,$(PLATFORM)),.exe)
+	$(O)/settings-test/test-handshake-deps$(if $(filter windows,$(PLATFORM)),.exe)
+
 # Host-only test of the SGSR 2 uniform layout and motion conversion (no game dump or Vulkan headers).
 .PHONY: test-sgsr2
 test-sgsr2:
 	@mkdir -p $(O)/settings-test
 	$(CC) -std=c11 -O2 -Iruntime tests/test_sgsr2.c -lm -o $(O)/settings-test/test-sgsr2$(if $(filter windows,$(PLATFORM)),.exe)
 	$(O)/settings-test/test-sgsr2$(if $(filter windows,$(PLATFORM)),.exe)
+
+# Host-only tests of the vendored FSR 3.1 sources (no GPU, no game dump): the Vulkan backend's memory types
+# and the upscaler's job schedule.
+FSR_TEST := $(CXX) -std=c++17 -O1 -w -include $(FSR)/src/$(if $(filter windows,$(PLATFORM)),ffx_mingw_portability.hpp,ffx_1_1_4_portability.hpp) \
+            -DFFX_FSR3UPSCALER=1 $(LIB_INC) \
+            $(addprefix -I$(FFX)/,include src/shared src/components src/backends/shared src/backends/shared/blob_accessors)
+.PHONY: test-fsr
+test-fsr:
+	@mkdir -p $(O)/fsr-test
+	$(FSR_TEST) -ffunction-sections -fdata-sections tests/test_fsr_memory.cpp $(FFX)/src/backends/vk/ffx_vk.cpp \
+	  $(addprefix $(FFX)/src/shared/,ffx_message.cpp ffx_assert.cpp) -Wl,--gc-sections -o $(O)/fsr-test/memory$(if $(filter windows,$(PLATFORM)),.exe)
+	$(O)/fsr-test/memory$(if $(filter windows,$(PLATFORM)),.exe)
+	$(FSR_TEST) tests/test_fsr_schedule.cpp $(addprefix $(FFX)/src/shared/,ffx_message.cpp ffx_object_management.cpp ffx_assert.cpp) \
+	  -o $(O)/fsr-test/schedule$(if $(filter windows,$(PLATFORM)),.exe)
+	$(O)/fsr-test/schedule$(if $(filter windows,$(PLATFORM)),.exe)
 
 # Host-only test of game-action rebinding (runtime/actions.c): ini, sampling, and the golden property of the defaults.
 .PHONY: test-actions
@@ -435,15 +537,26 @@ test-runtime-pcm:
 	$(CC) -std=gnu11 -O2 -Iruntime tests/test_runtime_pcm.c -lm -pthread -o $(O)/runtime-mod-test/test-runtime-pcm$(if $(filter windows,$(PLATFORM)),.exe)
 	$(O)/runtime-mod-test/test-runtime-pcm$(if $(filter windows,$(PLATFORM)),.exe)
 
+# On Windows, inlined UI fixtures in main and a nested test can each keep
+# a 1024-row buffer on the stack, exceeding MinGW's default 2 MiB reserve.
+ifeq ($(PLATFORM),windows)
+test-runtime-mod: private RTFLAGS += -Wl,--stack,8388608
+endif
 .PHONY: test-runtime-mod
-test-runtime-mod: test-runtime-pcm $(LIB_STAMPS) $(RM_LUA_OBJS) $(RM_WASM_OBJS)
-	@rm -rf $(O)/runtime-mod-test/mods && mkdir -p $(O)/runtime-mod-test/mods/native-test $(O)/runtime-mod-test/mods/native-p4 $(O)/runtime-mod-test/mods/native-weapon $(O)/runtime-mod-test/mods/native-hit $(O)/runtime-mod-test/mods/native-content
-	@for mode in 13 17 113 117 118; do \
+test-runtime-mod: test-runtime-pcm $(LIB_STAMPS) $(RM_LUA_OBJS) $(RM_WASM_OBJS) $(O)/updater/sha256.o
+	@rm -rf $(O)/runtime-mod-test/mods && mkdir -p $(O)/runtime-mod-test/mods/native-test $(O)/runtime-mod-test/mods/native-p4 $(O)/runtime-mod-test/mods/native-weapon $(O)/runtime-mod-test/mods/native-hit $(O)/runtime-mod-test/mods/native-content $(O)/runtime-mod-test/mods/v18
+	@for mode in 13 17 113 117 118 18 218 318 418 119; do \
 	    case $$mode in \
 	        13) defs="-DEXPECT_ABI=13 -DEXPECT_SIZE=944" ;; \
 	        113) defs="-DEXPECT_ABI=13 -DEXPECT_SIZE=944 -DREGISTER_BEFORE_FAIL=1" ;; \
 	        17) defs="-DEXPECT_ABI=17 -DEXPECT_SIZE=992" ;; \
-	        117|118) v=$$((mode - 100)); defs="-DABI_MIN=$$v -DABI_MAX=$$v -DEXPECT_ABI=17 -DEXPECT_SIZE=992" ;; \
+	        117) defs="-DABI_MIN=17 -DABI_MAX=17 -DEXPECT_ABI=17 -DEXPECT_SIZE=992" ;; \
+	        118) defs="-DABI_MIN=18 -DABI_MAX=18 -DEXPECT_ABI=18 -DEXPECT_SIZE=1016" ;; \
+	        18) defs="-DEXPECT_ABI=18 -DEXPECT_SIZE=1016" ;; \
+	        218) defs="-DABI_MIN=18 -DABI_MAX=18 -DEXPECT_ABI=18 -DEXPECT_SIZE=1016" ;; \
+	        318) defs="-DABI_MIN=17 -DABI_MAX=18 -DEXPECT_ABI=18 -DEXPECT_SIZE=1016" ;; \
+	        418) defs="-DABI_MIN=17 -DABI_MAX=18 -DEXPECT_ABI=18 -DEXPECT_SIZE=1016 -DREGISTER_BEFORE_FAIL=1" ;; \
+	        119) defs="-DABI_MIN=19 -DABI_MAX=19 -DEXPECT_ABI=19 -DEXPECT_SIZE=0" ;; \
 	    esac; \
 	    $(CC) -O2 -fPIC -shared -Iruntime $$defs tests/native_abi_mod.c \
 	        -o $(O)/runtime-mod-test/mods/native-test/abi-$$mode.$(if $(filter windows,$(PLATFORM)),dll,so) || exit 1; \
@@ -457,6 +570,9 @@ test-runtime-mod: test-runtime-pcm $(LIB_STAMPS) $(RM_LUA_OBJS) $(RM_WASM_OBJS)
 	        -o $(O)/runtime-mod-test/mods/native-monster$$abi/monster.$(if $(filter windows,$(PLATFORM)),dll,so) || exit 1; \
 	done
 	$(CC) -O2 -g -fPIC -shared -Iruntime tests/native_test_mod.c $(if $(filter windows,$(PLATFORM)),,-ldl) -o $(O)/runtime-mod-test/mods/native-test/native-test-mod.$(if $(filter windows,$(PLATFORM)),dll,so)
+	$(CC) -O2 -g -fPIC -shared -Iruntime tests/native_v18_mod.c $(if $(filter windows,$(PLATFORM)),,-ldl) -o $(O)/runtime-mod-test/mods/v18/v18.$(if $(filter windows,$(PLATFORM)),dll,so)
+	$(CC) -O2 -g -fPIC -shared -Iruntime -DV18_FAIL_INIT=1 tests/native_v18_mod.c $(if $(filter windows,$(PLATFORM)),,-ldl) -o $(O)/runtime-mod-test/mods/v18/v18-fail.$(if $(filter windows,$(PLATFORM)),dll,so)
+	$(CC) -O2 -g -fPIC -shared -Iruntime -DV18_CONTENT=1 tests/native_v18_mod.c $(if $(filter windows,$(PLATFORM)),,-ldl) -o $(O)/runtime-mod-test/mods/v18/v18-content.$(if $(filter windows,$(PLATFORM)),dll,so)
 	$(CC) -O2 -g -fPIC -shared -Iruntime tests/native_p4_mod.c $(if $(filter windows,$(PLATFORM)),,-ldl) -o $(O)/runtime-mod-test/mods/native-p4/native-p4-mod.$(if $(filter windows,$(PLATFORM)),dll,so)
 	$(CC) -O2 -g -fPIC -shared -Iruntime -Isdk/runtime-mod/lib tests/native_weapon_mod.c -o $(O)/runtime-mod-test/mods/native-weapon/native-weapon-mod.$(if $(filter windows,$(PLATFORM)),dll,so)
 	$(CC) -O2 -g -fPIC -shared -Iruntime tests/native_hit_mod.c -o $(O)/runtime-mod-test/mods/native-hit/native-hit-mod.$(if $(filter windows,$(PLATFORM)),dll,so)
@@ -469,19 +585,25 @@ ifeq ($(RM_WASM),1)
 	$(CC) --target=wasm32 -O2 -nostdlib -Isdk/runtime-mod/wasm -Wl,--no-entry -Wl,--export=rmod_init sdk/runtime-mod/examples/forge-content-c/main.c -o $(O)/runtime-mod-test/mods/forge-content-c/bridge.wasm
 	$(CC) --target=wasm32 -O2 -nostdlib -Isdk/runtime-mod/wasm -Wl,--no-entry -Wl,--export=rmod_init tests/style_module_mod.c -o $(O)/runtime-mod-test/mods/forge-content-c/style.wasm
 	$(CC) --target=wasm32 -O2 -nostdlib -Iruntime -Isdk/runtime-mod/wasm -Wl,--no-entry -Wl,--export=rmod_init tests/controller_mod.c -o $(O)/runtime-mod-test/mods/rm-wasm/controller.wasm
+	@mkdir -p $(O)/runtime-mod-test/mods/wasm-ldn
+	$(CC) --target=wasm32 -O2 -nostdlib -Isdk/runtime-mod/wasm -Wl,--no-entry -Wl,--export=rmod_init tests/wasm_ldn_mod.c -o $(O)/runtime-mod-test/mods/wasm-ldn/mod.wasm
 	@mkdir -p $(O)/runtime-mod-test/mods/wasm-monster
 	$(CC) --target=wasm32 -O2 -nostdlib -Iruntime -Isdk/runtime-mod/wasm -Wl,--no-entry -Wl,--export=rmod_init tests/wasm_monster_mod.c -o $(O)/runtime-mod-test/mods/wasm-monster/mod.wasm
 	@mkdir -p $(O)/runtime-mod-test/mods/wasm-test
 	$(CC) --target=wasm32 -O2 -nostdlib -Isdk/runtime-mod/wasm -Wl,--no-entry -Wl,--export=rmod_init -Wl,--export=on_hit -Wl,--export=on_frame -Wl,--export=on_nop tests/wasm_test_mod.c -o $(O)/runtime-mod-test/mods/wasm-test/mod.wasm
 	@mkdir -p $(O)/runtime-mod-test/mods/wasm-patch
 	$(CC) --target=wasm32 -O2 -nostdlib -Isdk/runtime-mod/wasm -Wl,--no-entry -Wl,--export=rmod_init tests/wasm_patch_mod.c -o $(O)/runtime-mod-test/mods/wasm-patch/mod.wasm
+	@mkdir -p $(O)/runtime-mod-test/mods/wasm-v18
+	$(CC) --target=wasm32 -O2 -nostdlib -Isdk/runtime-mod/wasm -Wl,--no-entry -Wl,--export=rmod_init -Wl,--export=on_frame tests/wasm_v18_mod.c -o $(O)/runtime-mod-test/mods/wasm-v18/mod.wasm
 	@mkdir -p $(O)/runtime-mod-test/mods/wasm-p4 $(O)/runtime-mod-test/mods/wasm-weapon $(O)/runtime-mod-test/mods/wasm-hit
-	$(CC) --target=wasm32 -O2 -nostdlib -Isdk/runtime-mod/wasm -Wl,--no-entry -Wl,--export=rmod_init -Wl,--export=on_frame -Wl,--export=wasm_hud -Wl,--export=wasm_page tests/wasm_p4_mod.c -o $(O)/runtime-mod-test/mods/wasm-p4/mod.wasm
+	$(CC) --target=wasm32 -O2 -nostdlib -Iruntime -Isdk/runtime-mod/wasm -Wl,--no-entry -Wl,--export=rmod_init -Wl,--export=on_frame -Wl,--export=wasm_hud -Wl,--export=wasm_page tests/wasm_p4_mod.c -o $(O)/runtime-mod-test/mods/wasm-p4/mod.wasm
+	@mkdir -p $(O)/runtime-mod-test/mods/wasm-raw
+	$(CC) --target=wasm32 -O2 -nostdlib -Isdk/runtime-mod/wasm -Wl,--no-entry -Wl,--export=rmod_init -Wl,--export=on_frame -Wl,--export=on_raw_before -Wl,--export=on_raw_around -Wl,--export=on_raw_after tests/wasm_raw_mod.c -o $(O)/runtime-mod-test/mods/wasm-raw/mod.wasm
 	$(CC) --target=wasm32 -O2 -nostdlib -Isdk/runtime-mod/wasm -Isdk/runtime-mod/lib -Wl,--no-entry -Wl,--export=rmod_init -Wl,--export=on_hit -Wl,--export=rm_content_before -Wl,--export=rm_content_after tests/wasm_weapon_mod.c -o $(O)/runtime-mod-test/mods/wasm-weapon/mod.wasm
 	$(CC) --target=wasm32 -O2 -nostdlib -Isdk/runtime-mod/wasm -Wl,--no-entry -Wl,--export=rmod_init -Wl,--export=on_settle -Iruntime tests/wasm_hit_mod.c -o $(O)/runtime-mod-test/mods/wasm-hit/mod.wasm
 	@if [ -n "$(WAMRC)" ] && [ -x "$(WAMRC)" ]; then mkdir -p $(O)/runtime-mod-test/mods/wasm-aot && cp $(O)/runtime-mod-test/mods/wasm-test/mod.wasm $(O)/runtime-mod-test/mods/wasm-aot/mod.wasm && "$(WAMRC)" -o $(O)/runtime-mod-test/mods/wasm-aot/mod.aot $(O)/runtime-mod-test/mods/wasm-aot/mod.wasm >/dev/null; echo "wasm-aot built with $(WAMRC)"; else echo "WAMRC not found: AOT test skipped"; fi
 endif
-	$(CC) $(RTFLAGS) $(RM_LUA_DEF) $(RM_LUA_INC) $(RM_WASM_DEF) $(WAMR_INC) -Iruntime tests/test_runtime_mod.c runtime/runtime_mod.c runtime/runtime_mod_pcm.c runtime/runtime_mod_gameplay.c runtime/runtime_mod_lua.c runtime/runtime_mod_wasm.c runtime/runtime_mod_ui.c runtime/runtime_mod_net.c runtime/runtime_mod_proxy.c runtime/touch_buttons.c runtime/touch_track.c runtime/log.c $(RM_LUA_OBJS) $(RM_WASM_OBJS) $(if $(filter 1,$(RM_WASM)),-lstdc++) $(if $(filter windows,$(PLATFORM)),-lws2_32 -lbcrypt,-ldl) -lm -pthread $(if $(filter windows,$(PLATFORM)),,-rdynamic) -o $(O)/runtime-mod-test/test-runtime-mod$(if $(filter windows,$(PLATFORM)),.exe)
+	$(CC) $(RTFLAGS) $(RM_LUA_DEF) $(RM_LUA_INC) $(RM_WASM_DEF) $(WAMR_INC) -Iruntime tests/test_runtime_mod.c runtime/runtime_mod.c runtime/runtime_mod_pcm.c runtime/runtime_mod_gameplay.c runtime/runtime_mod_lua.c runtime/runtime_mod_wasm.c runtime/runtime_mod_ui.c runtime/runtime_mod_net.c runtime/runtime_mod_proxy.c runtime/mod_handshake_host.c runtime/mod_handshake.c runtime/touch_buttons.c runtime/touch_track.c runtime/log.c $(RM_LUA_OBJS) $(RM_WASM_OBJS) $(O)/updater/sha256.o $(if $(filter 1,$(RM_WASM)),-lstdc++) $(if $(filter windows,$(PLATFORM)),-lws2_32 -lbcrypt,-ldl) -lm -pthread $(if $(filter windows,$(PLATFORM)),,-rdynamic) -o $(O)/runtime-mod-test/test-runtime-mod$(if $(filter windows,$(PLATFORM)),.exe)
 	$(O)/runtime-mod-test/test-runtime-mod$(if $(filter windows,$(PLATFORM)),.exe) $(O)/runtime-mod-test/mods
 
 # Hook-chain latency benchmark (host-only stubs; Lua + native chains). Not a Forge hook benchmark.
@@ -496,10 +618,10 @@ leak-runtime-mod: test-runtime-mod
 	RM_TEST_SKIP_WASM=1 valgrind --leak-check=summary --show-leak-kinds=definite --errors-for-leak-kinds=definite --error-exitcode=1 $(O)/runtime-mod-test/test-runtime-mod $(O)/runtime-mod-test/mods
 
 .PHONY: bench-runtime-mod
-bench-runtime-mod: $(LIB_STAMPS) $(RM_LUA_OBJS) $(RM_WASM_OBJS)
+bench-runtime-mod: $(LIB_STAMPS) $(RM_LUA_OBJS) $(RM_WASM_OBJS) $(O)/updater/sha256.o
 	@rm -rf $(O)/runtime-mod-test/benchmods && mkdir -p $(O)/runtime-mod-test/benchmods/bench-native
 	$(CC) -O2 -g -fPIC -shared -Iruntime tests/native_bench_mod.c -o $(O)/runtime-mod-test/benchmods/bench-native/native-bench.so
-	$(CC) $(RTFLAGS) $(RM_LUA_DEF) $(RM_LUA_INC) $(RM_WASM_DEF) $(WAMR_INC) -Iruntime tests/bench_runtime_mod.c runtime/runtime_mod.c runtime/runtime_mod_pcm.c runtime/runtime_mod_gameplay.c runtime/runtime_mod_lua.c runtime/runtime_mod_wasm.c runtime/runtime_mod_ui.c runtime/runtime_mod_net.c runtime/runtime_mod_proxy.c runtime/touch_buttons.c runtime/touch_track.c runtime/log.c $(RM_LUA_OBJS) $(RM_WASM_OBJS) $(if $(filter 1,$(RM_WASM)),-lstdc++) $(if $(filter windows,$(PLATFORM)),-lws2_32 -lbcrypt,-ldl) -lm -pthread -o $(O)/runtime-mod-test/bench-runtime-mod$(if $(filter windows,$(PLATFORM)),.exe)
+	$(CC) $(RTFLAGS) $(RM_LUA_DEF) $(RM_LUA_INC) $(RM_WASM_DEF) $(WAMR_INC) -Iruntime tests/bench_runtime_mod.c runtime/runtime_mod.c runtime/runtime_mod_pcm.c runtime/runtime_mod_gameplay.c runtime/runtime_mod_lua.c runtime/runtime_mod_wasm.c runtime/runtime_mod_ui.c runtime/runtime_mod_net.c runtime/runtime_mod_proxy.c runtime/mod_handshake_host.c runtime/mod_handshake.c runtime/touch_buttons.c runtime/touch_track.c runtime/log.c $(RM_LUA_OBJS) $(RM_WASM_OBJS) $(O)/updater/sha256.o $(if $(filter 1,$(RM_WASM)),-lstdc++) $(if $(filter windows,$(PLATFORM)),-lws2_32 -lbcrypt,-ldl) -lm -pthread -o $(O)/runtime-mod-test/bench-runtime-mod$(if $(filter windows,$(PLATFORM)),.exe)
 	$(O)/runtime-mod-test/bench-runtime-mod$(if $(filter windows,$(PLATFORM)),.exe) $(O)/runtime-mod-test/benchmods
 
 # Runtime Mods SDK checks: examples pass rmod_check, the bash/unit tests pass, and the SDK mod_api.h copy matches.
@@ -518,21 +640,39 @@ test-rmod-sdk:
 .PHONY: ci
 ci:
 	$(MAKE) test-native-abi
+	$(MAKE) test-handshake
+	$(MAKE) test-handshake-host
+	$(MAKE) test-handshake-deps
 	$(MAKE) test-layering
+	$(MAKE) test-license-bundle
 	$(MAKE) test-docs-links
 	$(MAKE) test-audio-pack
 	$(MAKE) test-rmod-sdk
+	$(MAKE) test-effects
+	$(MAKE) test-xianjue-fx
+	$(MAKE) test-sdk-helpers
 	$(MAKE) test-runtime-mod
 	$(MAKE) RM_LUA=lua54 test-runtime-mod
 	$(MAKE) test-mod-shaders
 	$(MAKE) test-touch-buttons
 	$(MAKE) test-settings-locale
+	$(MAKE) test-settings
+	$(MAKE) test-midjoin
+	$(MAKE) test-latejoin-xth
+	$(MAKE) test-roomkind
 
 .PHONY: test-layering
 test-layering:
 	python3 tools/check_layering.py
 
 .PHONY: test-docs-links
+# The OHOS HAP bundles the license texts as rawfile/licenses/ (assembled into the HAP by hvigor).
+# Keep those tracked copies identical to the source-side LICENSE and THIRD_PARTY_NOTICES.
+test-license-bundle:
+	cmp LICENSE ohos/mhgu-hap/entry/src/main/resources/rawfile/licenses/LICENSE
+	cmp THIRD_PARTY_NOTICES ohos/mhgu-hap/entry/src/main/resources/rawfile/licenses/THIRD_PARTY_NOTICES
+	@echo "license-bundle: HAP rawfile copies match LICENSE and THIRD_PARTY_NOTICES"
+
 test-docs-links:
 	python3 tools/check_docs_links.py
 
@@ -571,6 +711,13 @@ test-modlist:
 	@mkdir -p $(O)/settings-test
 	$(CC) $(RTFLAGS) tests/test_modlist.c runtime/net/modlist.c -o $(O)/settings-test/test-modlist$(if $(filter windows,$(PLATFORM)),.exe)
 	$(O)/settings-test/test-modlist$(if $(filter windows,$(PLATFORM)),.exe)
+
+# Host-only test of room types and the additive advertise-data trailer (runtime/net/roomkind.c).
+.PHONY: test-roomkind
+test-roomkind:
+	@mkdir -p $(O)/settings-test
+	$(CC) $(RTFLAGS) tests/test_roomkind.c runtime/net/roomkind.c -o $(O)/settings-test/test-roomkind$(if $(filter windows,$(PLATFORM)),.exe)
+	$(O)/settings-test/test-roomkind$(if $(filter windows,$(PLATFORM)),.exe)
 
 $(O)/gen/%.o: $(GEN)/%.c runtime/cpu.h runtime/vfp.h runtime/neon_rt.h $(O)/genflags.id
 	@mkdir -p $(dir $@)
@@ -736,6 +883,7 @@ $(O)/rt/%.o: runtime/%.c $(RT_HDRS)
 	@mkdir -p $(dir $@)
 	$(CC) $(RTFLAGS) -c $< -o $@
 
+$(O)/rt/runtime_mod.o: runtime/runtime_mod_report.inc runtime/runtime_mod_identity.inc
 $(O)/rt/forge_imgui.o: runtime/forge_imgui_thunks.inc $(IMGUI)/cimgui.h
 $(O)/rt/forge_imgui.o: RTFLAGS += -DCIMGUI_NO_EXPORT -Wno-unused-variable
 
@@ -750,6 +898,10 @@ $(O)/rt/settings_panel.o: runtime/settings_panel.cpp runtime/settings_panel.h ru
 $(O)/rt/binding_view.o: runtime/binding_view.cpp runtime/binding_view.h runtime/config.h runtime/keymap.h $(IMGUI)/imgui/imconfig.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(IMGUIFLAGS) $(IMGUI_VK_INC) -Wall -Iruntime -c $< -o $@
+
+$(O)/rt/nxinstall.o: runtime/nxinstall.cpp runtime/nxinstall.h runtime/game_install.h
+	@mkdir -p $(dir $@)
+	$(CXX) -std=c++17 -O2 -g $(LIB_INC) -Wall -Iruntime -c $< -o $@
 
 $(O)/rt/overlay.o $(O)/rt/touch_hud.o: runtime/touch_displays.h runtime/touch.h runtime/settings_panel.h runtime/settings_locale.h runtime/config.h runtime/perfstats.h
 $(O)/rt/touch_hud.o: runtime/touch_hud.cpp runtime/touch_hud.h runtime/touch_icons.h runtime/hle/input_view.h runtime/touch_buttons.h
@@ -793,6 +945,9 @@ $(O)/rt/nvn/vulkan/vma.o: runtime/nvn/vulkan/vma.cpp
 	$(CXX) -std=c++17 -O2 -w $(VK_DEFS) -Ithird_party/vk_mem_alloc -c $< -o $@
 
 # The SGSR 2 GLSL is data: .incbin paths are relative to where make runs, as with FSR's shaders above.
+$(O)/rnnoise/%.o: third_party/rnnoise/src/%.c
+	@mkdir -p $(dir $@)
+	$(CC) -O2 -w -Ithird_party/rnnoise/include -c $< -o $@
 $(O)/sgsr2/src/sgsr2_glsl.o: $(SGSR2)/src/sgsr2_glsl.c $(wildcard $(SGSR2_GLSL)/*.fs) third_party/sgsr2/src/sgsr2_glsl.h
 	@mkdir -p $(dir $@)
 	$(CC) -std=c11 -DSGSR2_GLSL_DIR='"$(SGSR2_GLSL)"' -c $< -o $@
@@ -806,6 +961,10 @@ FSR_FORCED := $(addprefix $(FSR)/src/,ffx_1_1_4_portability.hpp ffx_mingw_portab
 $(O)/fsr/%.cpp.o: $(FSR)/%.cpp $(FSR_FORCED) $(FSR)/include/ffx_vk_portable.h
 	@mkdir -p $(dir $@)
 	$(CXX) -std=c++17 $(FSRFLAGS) -include $(FSR)/src/$(if $(filter windows,$(PLATFORM)),ffx_mingw_portability.hpp,ffx_1_1_4_portability.hpp) -c $< -o $@
+
+ifeq ($(EFFEKSEER),1)
+include runtime/effects/effekseer.mk
+endif
 
 $(EXE): $(RT_OBJ) $(AV_DEPS)
 	@mkdir -p $(dir $@)
@@ -957,6 +1116,18 @@ $(B)/NotoEmoji-Regular.ttf: extras/fonts/NotoEmoji-Regular.ttf
 	@mkdir -p $(dir $@)
 	cp $< $@
 cjkfont: $(addprefix $(B)/,$(BUNDLED_FONTS))
+
+# mhguxx-texextract: every texture in the game files as PNG, named as [Graphics] TextureDump names them
+# (tools/texextract/texextract.c): make texextract, then
+#   build/mhguxx-texextract <romfs folder> <output folder> [<mod romfs folder> ...]
+comma := ,
+TEXEXTRACT := $(B)/mhguxx-texextract$(if $(filter windows,$(PLATFORM)),.exe)
+TEXEXTRACT_SRC := tools/texextract/texextract.c runtime/nvn/tegra.c runtime/nvn/formats.c runtime/nvn/bcn.c runtime/nvn/astc.c
+.PHONY: texextract
+texextract: $(TEXEXTRACT)
+$(TEXEXTRACT): $(TEXEXTRACT_SRC) runtime/nvn/tegra.h runtime/nvn/bcn.h runtime/nvn/astc.h
+	@mkdir -p $(dir $@)
+	$(CC) -O2 -pthread -o $@ $(TEXEXTRACT_SRC) $(if $(filter windows,$(PLATFORM)),-fuse-ld=lld -static-libgcc -Wl$(comma)-Bstatic -lz -lwinpthread -Wl$(comma)-Bdynamic,-lz)
 
 LICENSE_TXT = $(B)/licenses/LICENSE.txt $(B)/licenses/THIRD_PARTY_NOTICES.txt $(if $(AV_DEPS),$(B)/licenses/FFmpeg.txt) \
               $(if $(SDL_DEPS),$(B)/licenses/SDL3.txt) $(if $(SHADERC_DEPS),$(B)/licenses/shaderc.txt) \
@@ -1125,6 +1296,13 @@ test-midjoin:
 	@mkdir -p $(O)/settings-test
 	$(CC) -std=c11 -O2 -Wall -Wextra -Iruntime tests/test_midjoin.c -o $(O)/settings-test/test-midjoin$(if $(filter windows,$(PLATFORM)),.exe)
 	$(O)/settings-test/test-midjoin$(if $(filter windows,$(PLATFORM)),.exe)
+
+# XTH fallback's pure host/guest state lifecycle (runtime/hle/latejoin_xth.h).
+.PHONY: test-latejoin-xth
+test-latejoin-xth:
+	@mkdir -p $(O)/settings-test
+	$(CC) -std=c11 -O2 -Wall -Wextra -Iruntime tests/test_latejoin_xth.c -o $(O)/settings-test/test-latejoin-xth$(if $(filter windows,$(PLATFORM)),.exe)
+	$(O)/settings-test/test-latejoin-xth$(if $(filter windows,$(PLATFORM)),.exe)
 
 # On-screen touch controls' pure logic (runtime/touch.c): no SDL or game files required.
 .PHONY: test-touch

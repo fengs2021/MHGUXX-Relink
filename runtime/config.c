@@ -121,6 +121,8 @@
     /* [Graphics] */                                                                                \
     .draw_distance = 1.0f,                                                                          \
     .aniso = 1,                                                                                     \
+    .texture_dump = 0,                                                                              \
+    .texture_pack = TEXPACK_AUTO,                                                                    \
     .smooth_gradients = 0,                                                                         \
     .fix_walk_cycle = 1,                                                                            \
     .fix_kerning = 1,                                                                               \
@@ -150,6 +152,7 @@
     .show_battery = BATTERY_OFF,                                                                    \
     .show_temperature = TEMP_OFF,                                                                   \
     .fps = 60,                                                                                      \
+    .background_fps = 30,                                                                           \
     .vsync = 1,                                                                                     \
     .shader_prewarm = 1,                                                                            \
     .loading_indicator = 1,                                                                         \
@@ -166,6 +169,8 @@
     .persistent_lock_on = 0,                                                                        \
     .kbm_prompts = 1,                                                                               \
     .combo_window = COMBO_LENIENT,                                                                  \
+    .gyro = 1,                                                                                      \
+    .game_buttons = GAME_BUTTONS_AUTO,                                                              \
     .chat_key = "/",                                                                                \
     .pause_key = "Pause",                                                                           \
     .forge_key = "Insert",                                                                          \
@@ -188,6 +193,7 @@
     .ldn_key = "",                                                                                  \
     .ldn_direct = 1,                                                                                \
     .ldn_autokick = 0,                                                                              \
+    .room_type = 0,                                                                                 \
     .ldn_friend_requests = 1,                                                                       \
     .ldn_friend_online_notices = 0,                                                                 \
     .ldn_friend_hub_notices = 0,                                                                    \
@@ -196,6 +202,7 @@
     .ldn_room_serve_port = 24872,                                                                   \
     .sync_small_monsters = 1,                                                                       \
     .allow_live_join = 1,                                                                           \
+    .late_join = 1,                                                                                 \
     .lag_compensation = 1,                                                                          \
     .accept_modded_damage = 0,                                                                      \
     .share_urgent = 1,                                                                              \
@@ -214,6 +221,13 @@
     .volume = 100,                                                                                  \
     .mute_in_background = 0,                                                                        \
     .audio_output = AUDIO_OUT_STEREO,                                                               \
+    /* [Voice] */                                                                                   \
+    .voice_mode = 0,                                                                                \
+    .talk_key = "V",                                                                                \
+    .talk_button = 0,                                                                               \
+    .mic_volume = 100,                                                                              \
+    .noise_suppression = 1,                                                                         \
+    .voice_volume = 70,                                                                             \
     /* [Application] */                                                                             \
     .confirm_exit = 1,                                                                              \
     .language = 0,                                                                                  \
@@ -222,6 +236,7 @@
     .menu_scale = 100,                                                                              \
     .forge_scale = 100,                                                                             \
     .updates = UPDATES_ASK,                                                                         \
+    .update_notice = 1,                                                                             \
     .save_location = "",                                                                            \
     .backups_on = 1,                                                                                \
     .save_backups = 10,                                                                             \
@@ -233,6 +248,7 @@
     .touch_look = 0,                                                                                \
     .touch_opacity = 100,                                                                           \
     .touch_floating_left = 0,                                                                       \
+    .touch_camera_speed = 1.0f,                                                                     \
     .touch_combo = {"", "", "", "", "", ""},                                                        \
     .touch_combo_name = {"", "", "", "", "", ""},                                                   \
     .touch_combo_pad = {"", "", "", "", "", ""},                                                    \
@@ -249,12 +265,31 @@ uint32_t g_render_size[2] = {1920, 1080};
 uint32_t g_render_host[2] = {1920, 1080};
 float g_rscale[2] = {1.0f, 1.0f};
 uint32_t g_gpu_pool_size = 0x35200000u;  // the game's GPU pool for render targets and textures (gen.py PATCHES)
+char g_gpu_name[128];
+uint64_t g_gpu_vram;
+int g_gpu_integrated;
+int texpack_recommended(uint64_t vram, int integrated) {
+    const uint64_t GB = 1024ull * 1024 * 1024;
+    if (!vram) return TEXPACK_GEAR;  // (not known: the light one)
+    if (integrated) return vram >= GB * 3 / 2 ? TEXPACK_GEAR : TEXPACK_OFF;
+    return vram < GB * 3 / 2 ? TEXPACK_OFF : vram < GB * 7 / 2 ? TEXPACK_GEAR : TEXPACK_ALL;
+}
+int texpack_effective(void) {
+    return g_config.texture_pack == TEXPACK_AUTO ? texpack_recommended(g_gpu_vram, g_gpu_integrated) : g_config.texture_pack;
+}
 float g_render_aspect = 16.0f / 9.0f;
 float g_fov_scale = 1.0f;
 uint32_t g_ui_size[2] = {1280, 720};
 float g_ui_anchor_aspect = 16.0f / 9.0f;
 uint32_t g_fsr_output[2];
 float g_fsr_lod_bias;
+
+// AMD's FSR 3.1 guide: one mip sharper than the render ratio, for the detail its jittered frames can add up.
+// SGSR 2 keeps the plain ratio.
+static float fsr_lod_bias(int render_w) {
+    float ratio = log2f((float)render_w / (float)g_fsr_output[0]);
+    return g_config.upscaler_method == UPSCALER_SGSR2 ? ratio : ratio - 1.0f;
+}
 
 static const char DEFAULT_INI[] =
     "; MHGUXX-Relink settings. Delete this file to reset to default settings, the file is regenerated.\n"
@@ -399,6 +434,15 @@ static const char DEFAULT_INI[] =
     "; Default: Off\n"
     "AnisotropicFiltering = Off\n"
     "\n"
+    "; Save every texture the game loads to textures/dump/ as PNG, for making a high-resolution pack\n"
+    "; Default: Off\n"
+    "TextureDump = Off\n"
+    "\n"
+    "; High-resolution textures from textures/load/ (tools/texpack/upscale.py): Off none, Gear equipment, All also monsters\n"
+    "; Auto, Off, Gear, All\n"
+    "; Default: Auto\n"
+    "TexturePack = Auto\n"
+    "\n"
     "; Renders the picture with 16 bits per colour instead of 8, so dark skies and soft glows show no colour bands.\n"
     "; Slightly impacts GPU performance.\n"
     "; Default: Off\n"
@@ -522,6 +566,11 @@ static const char DEFAULT_INI[] =
     "; Default: 60\n"
     "FPS = 60\n"
     "\n"
+    "; Frame rate limit while another window has focus (0: same as FPS). The graphics card is left for the other window\n"
+    "; Between 0 and 240\n"
+    "; Default: 30\n"
+    "BackgroundFPS = 30\n"
+    "\n"
     "; Off: least delay, but the picture can tear. For FPS above your refresh rate.\n"
     "; On (Low latency): no tearing; may stutter when FPS equals your refresh rate.\n"
     "; Smooth: steadiest when FPS equals your refresh rate; one frame more delay.\n"
@@ -623,6 +672,15 @@ static const char DEFAULT_INI[] =
     "; Default: /\n"
     "ChatKey = /\n"
     "\n"
+    "; The controller's motion sensors (gyro, accelerometer) as the game's six-axis sensor, for mods\n"
+    "; Default: On\n"
+    "Gyro = On\n"
+    "\n"
+    "; The controller pictures in the game's own prompts: Auto (by the controller in use), Switch, Xbox, PlayStation,\n"
+    "; or Keyboard (the keyboard and mouse prompts, also controlled by KeyboardPrompts)\n"
+    "; Default: Auto\n"
+    "GameButtons = Auto\n"
+    "\n"
     "; Pause/Suspend: the key that pauses the game and resumes it (Esc and Enter resume it too). Offline only: not in a\n"
     "; hub or with Hunter Search, and not while the game saves. A key's name as the settings menu shows it, or nothing\n"
     "; for none\n"
@@ -666,6 +724,12 @@ static const char DEFAULT_INI[] =
     "; (a Steam Deck's) can't press anything either. The keyboard still works. For playing on a controller only\n"
     "; Default: On\n"
     "MouseInput = On\n"
+    "\n"
+    "; For playing with the mouse and a controller at the same time: the pointer always shows in menus that take the\n"
+    "; mouse, and the controller's sticks and buttons don't hide it. Mouse clicks don't switch the button prompts to\n"
+    "; the keyboard's while a controller is connected\n"
+    "; Default: Off\n"
+    "HybridInput = Off\n"
     "\n"
     "[Keybinds]\n"
     "; The keys or mouse buttons for each Switch button, for moving (the left stick) and for turning the item bar\n"
@@ -729,6 +793,14 @@ static const char DEFAULT_INI[] =
     "; installed. Recommended to turn this On for public hubs. Defaults to Off. Currently experimental, use at your own risk!\n"
     "AutokickCheaters = Off\n"
     "\n"
+    "; RoomType: the kind of hub you create. Auto marks it as Modded when this game has Forge mods, enabled cheat codes or\n"
+    "; Runtime Mods loaded, and as NoMods otherwise. Choose NoMods yourself when your mods only assist you (UI, overlays,\n"
+    "; quality-of-life) and don't change gameplay for other hunters. Modded means other players may need mods too. Hub\n"
+    "; listings and joins say which kind a hub is; nobody is blocked from joining either kind. Takes effect at the next\n"
+    "; hub you create.\n"
+    "; Values: Auto, NoMods, Modded. Default: Auto\n"
+    "RoomType = Auto\n"
+    "\n"
     "; FriendRequests = On: players can send you friend requests (you accept or reject them in the settings menu), and\n"
     "; the other players in your hub see your friend code to add you. A request you reject stays rejected until the\n"
     "; game restarts, unless you add that player yourself. Off: no requests and your code isn't shared in hubs; you can\n"
@@ -760,6 +832,14 @@ static const char DEFAULT_INI[] =
     "; Default: On\n"
     "LagCompensation = On\n"
     "\n"
+    "; Experimental. A quest of the hub can still be joined after its host has departed: it stays on the Quest Board until\n"
+    "; the hunt is over, and the newcomer goes to the gate as usual. Every hunter in that quest needs this On (and a\n"
+    "; version of the port that has it): otherwise the quest closes when it departs, as in the original game.\n"
+    "; Emulator players in a crossplay hub need the Late Join Forge plugin for it.\n"
+    "; The F1 menu has one switch for this and AllowLiveJoin; both keys must be On (either Off disables both).\n"
+    "; Default: On\n"
+    "LateJoin = On\n"
+    "\n"
     "; Apply the hit reports other hunters send even when this game doesn't have their weapon, style, moves or\n"
     "; damage values. Needed in rooms where players use different mods. This trusts the hunter's own game: a modified\n"
     "; client can report any damage, so use it only in private rooms with people you trust. AutokickCheaters still\n"
@@ -780,6 +860,7 @@ static const char DEFAULT_INI[] =
     "ShareDeviantCredit = On\n"
     "\n"
     "; Allow joining an ongoing quest and admitting new hunters to this quest.\n"
+    "; The F1 menu has one switch for this and LateJoin; both keys must be On (either Off disables both).\n"
     "; Default: On\n"
     "AllowLiveJoin = On\n"
     "; Crossplay with Ryujinx players. RyuServers: Ryujinx LDN servers whose lobbies show up in Search Hubs next to\n"
@@ -884,6 +965,38 @@ static const char DEFAULT_INI[] =
     "; Default: empty\n"
     "Device =\n"
     "\n"
+    "[Voice]\n"
+    "; Voice chat with the other players of a multiplayer game (on this port)\n"
+    "; Off: the microphone stays closed. Always: your voice is sent while the microphone hears more than a breath\n"
+    "; PushToTalk: while TalkKey or TalkButton is held\n"
+    "; Default: Off\n"
+    "VoiceChat = Off\n"
+    "\n"
+    "; Push to talk on the keyboard (SDL's key name, empty: none)\n"
+    "; Default: V\n"
+    "TalkKey = V\n"
+    "\n"
+    "; Push to talk on a controller\n"
+    "; None, Misc (Share / Capture), Paddle1 to Paddle4, Touchpad, Back, LeftStick, RightStick\n"
+    "; Default: None\n"
+    "TalkButton = None\n"
+    "\n"
+    "; Noise suppression: fans, keyboards and the room taken out of your microphone before it is sent (RNNoise)\n"
+    "; On, Off\n"
+    "; Default: On\n"
+    "NoiseSuppression = On\n"
+    "\n"
+    "; Volume of your microphone, in percent (a quiet voice is also raised by itself, up to 4 times)\n"
+    "; Between 0 and 100\n"
+    "; Default: 100\n"
+    "MicVolume = 100\n"
+    "\n"
+    "; Volume of the other players' voices, in percent (the game's volume doesn't lower them; 100 is twice as loud as\n"
+    "; they come)\n"
+    "; Between 0 and 100\n"
+    "; Default: 70\n"
+    "VoiceVolume = 70\n"
+    "\n"
     "[Application]\n"
     "; Ask before the game window closes (closing does not automatically save the game)\n"
     "; Default: On\n"
@@ -920,6 +1033,10 @@ static const char DEFAULT_INI[] =
     "; Ask, Auto, Off\n"
     "; Default: Ask\n"
     "Updates = Ask\n"
+    "\n"
+    "; Show a notice in game when a newer release is on GitHub (nothing is downloaded or installed)\n"
+    "; Default: On\n"
+    "UpdateNotice = On\n"
     "\n"
     "; PC only. The folder the save is kept in (the one that holds save_0), for example on another drive or in a synced\n"
     "; folder. Empty: the default (%APPDATA%\\MHGUXX-Relink\\save on Windows, ~/.local/share/MHGUXX-Relink/save on Linux).\n"
@@ -969,6 +1086,12 @@ static const char DEFAULT_INI[] =
     "; On: touch empty space on the left half to place the movement stick. Lift to hide it. Off: use its saved position.\n"
     "; Default: Off\n"
     "FloatingLeftStick = Off\n"
+    "\n"
+    "; Touch camera speed: how fast dragging the screen turns the hunt camera (1: about 90 degrees for a drag of the\n"
+    "; screen's height). Lower is slower, higher is faster. Per-button toggle/hold mode is set in the layout editor\n"
+    "; (touch.txt's optional sixth field).\n"
+    "; Default: 1.0\n"
+    "CameraSpeed = 1.0\n"
     "\n"
     "; Combined buttons: six extra on-screen buttons, each pressing several of the game's buttons together\n"
     "; (for example A+X, ZL+R, L+Up). Button names: A, B, X, Y, L, R, ZL, ZR, Plus, Minus, Up, Down, Left, Right, L3, R3.\n"
@@ -1247,6 +1370,8 @@ const ConfigSetting g_settings[] = {
     {"Graphics", "DrawDistance", SET_FLOAT, F(draw_distance), 0, 0.0f, 10.0f, NULL, NULL, false, ERR_DRAW},
     {"Graphics", "AnisotropicFiltering|Anisotropy|AF", SET_CHOICE, F(aniso), 0, 0, 0, "Off|none|0|1|1x,2x|2,4x|4,8x|8,16x|16",
      aniso_values, false, ERR_MISC},
+    ON_OFF("Graphics", "TextureDump", texture_dump, true),
+    {"Graphics", "TexturePack", SET_CHOICE, F(texture_pack), 0, 0, 0, "Auto,Off|none,Gear|equipment,All|on", NULL, true, ERR_MISC},
     ON_OFF("Graphics", "SmoothGradients", smooth_gradients, false),
     ON_OFF("Graphics", "FixKerning", fix_kerning, false),
     ON_OFF("Graphics", "FixWalkCycle", fix_walk_cycle, true),
@@ -1278,6 +1403,7 @@ const ConfigSetting g_settings[] = {
     {"Performance", "ShowTemperature", SET_CHOICE, F(show_temperature), 0, 0, 0, "Off,Celsius|C,Fahrenheit|F", NULL, false, ERR_MISC},
     {"Performance", "ShowPower", SET_CHOICE, F(show_power), 0, 0, 0, "Off,WithFPS,ByItself", NULL, false, ERR_MISC},
     {"Performance", "FPS|FrameRate", SET_INT, F(fps), 0, 30, 240, NULL, NULL, false, ERR_MISC},
+    {"Performance", "BackgroundFPS", SET_INT, F(background_fps), 0, 0, 240, NULL, NULL, false, ERR_MISC},
     {"Performance", "VSync", SET_CHOICE, F(vsync), 0, 0, 0, "Off|0|false|no,On|lowlatency|1|true|yes,Smooth|fifo|2", NULL, false,
      ERR_VSYNC},
     ON_OFF("Performance", "ShaderPrewarm", shader_prewarm, true),
@@ -1298,6 +1424,8 @@ const ConfigSetting g_settings[] = {
     ON_OFF("Controls", "MenuChord", menu_chord, false),
     ON_OFF("Controls", "TitleBackExit", title_back_exit, false),
     {"Controls", "ComboInputWindow", SET_CHOICE, F(combo_window), 0, 0, 0, "Lenient,Strict", NULL, false, ERR_MISC},
+    ON_OFF("Controls", "Gyro", gyro, false),
+    {"Controls", "GameButtons", SET_CHOICE, F(game_buttons), 0, 0, 0, "Auto,Switch|nintendo,Xbox,PlayStation|ps|playstation,Keyboard|keys", NULL, false, ERR_MISC},
     {"Controls", "ChatKey", SET_TEXT, F(chat_key), sizeof g_config.chat_key, 0, 0, NULL, NULL, false, ERR_MISC},
     {"Controls", "PauseKey", SET_TEXT, F(pause_key), sizeof g_config.pause_key, 0, 0, NULL, NULL, false, ERR_MISC},
     {"Controls", "ForgeMenuKey", SET_TEXT, F(forge_key), sizeof g_config.forge_key, 0, 0, NULL, NULL, false, ERR_MISC},
@@ -1308,6 +1436,7 @@ const ConfigSetting g_settings[] = {
     {"Mouse", "MouseCapture", SET_CHOICE, F(mouse_capture), 0, 0, 0, "Click,Hunt", NULL, false, ERR_MISC},
     ON_OFF("Mouse", "MenuMouse", menu_mouse, false),
     ON_OFF("Mouse", "MouseInput", mouse_input, false),
+    ON_OFF("Mouse", "HybridInput", hybrid_input, false),
     ON_OFF("Touch", "Enable", touch_enable, false),
     ON_OFF("Touch", "HideWithController", touch_hide_with_controller, false),
     {"Touch", "IconSet", SET_CHOICE, F(touch_icon_set), 0, 0, 0,
@@ -1320,6 +1449,7 @@ const ConfigSetting g_settings[] = {
      "08-flat-color-nofire|FlatColorNoFire|flat-color-nofire", NULL, false, ERR_MISC},
     {"Touch", "Opacity", SET_INT, F(touch_opacity), 0, 30, 100, NULL, NULL, false, ERR_MISC},
     ON_OFF("Touch", "FloatingLeftStick", touch_floating_left, false),
+    {"Touch", "CameraSpeed", SET_FLOAT, F(touch_camera_speed), 0, 0.2f, 5.0f, NULL, NULL, false, ERR_VIEW},
 #define COMBO(n)                                                                                                \
     {"Touch", "Combo" #n, SET_TEXT, F(touch_combo[n - 1]), sizeof g_config.touch_combo[0], 0, 0, NULL, NULL, false, \
      ERR_MISC}
@@ -1340,6 +1470,7 @@ const ConfigSetting g_settings[] = {
 #undef COMBO_PAD
 #undef COMBO_NAME
 #undef COMBO
+
     KEYS("MoveUp", BIND_MOVE_UP), KEYS("MoveDown", BIND_MOVE_DOWN), KEYS("MoveLeft", BIND_MOVE_LEFT),
     KEYS("MoveRight", BIND_MOVE_RIGHT), KEYS("Walk", BIND_WALK), KEYS("A", BIND_A), KEYS("B", BIND_B), KEYS("X", BIND_X),
     KEYS("Y", BIND_Y), KEYS("L", BIND_L), KEYS("R", BIND_R), KEYS("ZL", BIND_ZL), KEYS("ZR", BIND_ZR),
@@ -1362,6 +1493,8 @@ const ConfigSetting g_settings[] = {
     {"Multiplayer", "Key", SET_TEXT, F(ldn_key), sizeof g_config.ldn_key, 0, 0, NULL, NULL, false, ERR_SERVER},
     ON_OFF("Multiplayer", "Direct", ldn_direct, false),
     ON_OFF("Multiplayer", "AutokickCheaters", ldn_autokick, false),
+    {"Multiplayer", "RoomType", SET_CHOICE, F(room_type), 0, 0, 0, "Auto,NoMods|AssistOnly|Vanilla,Modded|Mod", NULL,
+     false, ERR_MISC},
     ON_OFF("Multiplayer", "FriendRequests", ldn_friend_requests, false),
     ON_OFF("Multiplayer", "FriendOnlineNotices", ldn_friend_online_notices, false),
     ON_OFF("Multiplayer", "FriendHubNotices", ldn_friend_hub_notices, false),
@@ -1370,6 +1503,7 @@ const ConfigSetting g_settings[] = {
     ON_OFF("Multiplayer", "SyncSmallMonsters", sync_small_monsters, false),
     ON_OFF("Multiplayer", "AllowLiveJoin", allow_live_join, false),
     ON_OFF("Multiplayer", "LagCompensation", lag_compensation, false),
+    ON_OFF("Multiplayer", "LateJoin", late_join, false),
     ON_OFF("Multiplayer", "AcceptModdedDamage", accept_modded_damage, false),
     ON_OFF("Multiplayer", "ShareUrgentCredit", share_urgent, false),
     ON_OFF("Multiplayer", "ShareDeviantCredit", share_deviant, false),
@@ -1399,6 +1533,12 @@ const ConfigSetting g_settings[] = {
     ON_OFF("Audio", "MuteInBackground", mute_in_background, false),
     {"Audio", "Output", SET_CHOICE, F(audio_output), 0, 0, 0, "Stereo|2.0,5.1|surround|5.1surround", NULL, false, ERR_MISC},
     {"Audio", "Device", SET_TEXT, F(audio_device), sizeof g_config.audio_device, 0, 0, NULL, NULL, false, ERR_MISC},
+    {"Voice", "VoiceChat", SET_CHOICE, F(voice_mode), 0, 0, 0, "Off,Always,PushToTalk|ptt", NULL, false, ERR_MISC},
+    {"Voice", "TalkKey", SET_TEXT, F(talk_key), sizeof g_config.talk_key, 0, 0, NULL, NULL, false, ERR_MISC},
+    {"Voice", "TalkButton", SET_CHOICE, F(talk_button), 0, 0, 0, TALK_BUTTONS, NULL, false, ERR_MISC},
+    {"Voice", "MicVolume", SET_INT, F(mic_volume), 0, 0, 100, NULL, NULL, false, ERR_MISC},
+    ON_OFF("Voice", "NoiseSuppression", noise_suppression, false),
+    {"Voice", "VoiceVolume", SET_INT, F(voice_volume), 0, 0, 100, NULL, NULL, false, ERR_MISC},
     ON_OFF("Application", "ConfirmExit", confirm_exit, false),
     {"Application", "Language", SET_CHOICE, F(language), 0, 0, 0,
      "English|en,Spanish|es,中文|zh|chinese,한국어|ko|korean,日本語|ja|japanese,Français|fr|french,Deutsch|de|german,Русский|ru|russian",
@@ -1408,6 +1548,7 @@ const ConfigSetting g_settings[] = {
     {"Application", "MenuScale", SET_INT, F(menu_scale), 0, 50, 200, NULL, NULL, false, ERR_SCALE},
     {"Application", "ForgeMenuScale", SET_INT, F(forge_scale), 0, 50, 300, NULL, NULL, false, ERR_SCALE},
     {"Application", "Updates", SET_CHOICE, F(updates), 0, 0, 0, "Ask,Auto|automatic,Off|never", NULL, false, ERR_UPDATES},
+    ON_OFF("Application", "UpdateNotice", update_notice, false),
     {"Application", "SaveLocation", SET_TEXT, F(save_location), sizeof g_config.save_location, 0, 0, NULL, NULL, true, ERR_FOLDER},
     ON_OFF("Save Backups", "Backups", backups_on, false),
     {"Save Backups", "BackupsKept", SET_INT, F(save_backups), 0, 1, 100, NULL, NULL, false, ERR_BACKUPS},
@@ -1983,6 +2124,7 @@ void config_load(void) {
     if ((e = getenv("MHGU_LAGCOMP"))) g_config.lag_compensation = atoi(e) != 0;
     if ((e = getenv("MHGU_ACCEPT_MODDED_DAMAGE")) && *e) g_config.accept_modded_damage = atoi(e) != 0;
     if ((e = getenv("MHGU_AUTOKICK"))) g_config.ldn_autokick = atoi(e) != 0;
+    if ((e = getenv("MHGU_ROOM_TYPE")) && *e) config_parse(config_setting("RoomType"), e, &g_config);
     if ((e = getenv("MHGU_LDN_JOIN"))) snprintf(g_config.ldn_join, sizeof g_config.ldn_join, "%s", e);
     if ((e = getenv("MHGU_LDN_SERVER"))) snprintf(g_config.ldn_server, sizeof g_config.ldn_server, "%s", e);
     if ((e = getenv("MHGU_LDN_KEY"))) snprintf(g_config.ldn_key, sizeof g_config.ldn_key, "%s", e);
@@ -2065,9 +2207,7 @@ void config_load(void) {
         if (g_config.msaa > 1) LOG("[config] FSR is on: MSAA off (FSR does the anti-aliasing)\n");
         if (g_config.fxaa) LOG("[config] FSR is on: FXAA off (FSR does the anti-aliasing)\n");
         g_config.msaa = 1, g_config.fxaa = 0;
-        // textures are sampled for the output size (AMD's recommendation: log2(render / output)); MHGU_FSR_LODBIAS
-        // overrides (A/B)
-        g_fsr_lod_bias = log2f((float)w / (float)g_fsr_output[0]);
+        g_fsr_lod_bias = fsr_lod_bias(w);  // (MHGU_FSR_LODBIAS overrides it, A/B)
         if ((e = getenv("MHGU_FSR_LODBIAS"))) g_fsr_lod_bias = strtof(e, NULL);
         LOG("[config] %s %s (x%.1f): the 3D picture at %dx%d, upscaled to %ux%u, sharpness %.2f, texture LOD bias "
             "%.2f\n", g_config.upscaler_method == UPSCALER_SGSR2 ? "SGSR 2" : "FSR 3.1", names[g_config.fsr_quality], r, w, h,
@@ -2092,7 +2232,7 @@ void config_load(void) {
             fit_aspect((int)(w * s), (int)(h * s), aspect, &w, &h);
             while ((uint64_t)w * (uint64_t)h > max_px) fit_aspect(w - 8, h - 8, aspect, &w, &h);
             LOG("[config] 3D resolution %dx%d is more than the game's memory holds: using %dx%d\n", ow, oh, w, h);
-            if (g_config.fsr && !getenv("MHGU_FSR_LODBIAS")) g_fsr_lod_bias = log2f((float)w / (float)g_fsr_output[0]);
+            if (g_config.fsr && !getenv("MHGU_FSR_LODBIAS")) g_fsr_lod_bias = fsr_lod_bias(w);
         }
     } else if (w > 16384 || h > 16384) {  // (the largest image GPUs make)
         int ow = w, oh = h;

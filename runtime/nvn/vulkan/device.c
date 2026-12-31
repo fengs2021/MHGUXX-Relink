@@ -26,8 +26,10 @@ void vk_scene_present(void);  // exec.c
 #include "../../platform/ohos_perf.h"
 #endif
 #include "../../engine_module.h"
+#include "../../net/net.h"
 #include "../../hud_touch.h"
 #include "../../overlay.h"
+#include "../../romfs.h"
 #include "../../settings_locale.h"
 #include "framegen.h"
 #ifdef MHGU_OHOS
@@ -36,6 +38,9 @@ void vk_scene_present(void);  // exec.c
 #include "fsr.h"
 #include "hdr.h"
 #include "vk.h"
+#ifdef MHGU_SCENE_EFFECTS
+#include "../../effects/scene_effects.h"
+#endif
 #include "vk_driver.h"
 #ifdef __ANDROID__
 #include <android/native_window.h>
@@ -276,6 +281,16 @@ static void pick_device(void) {
     free(qp);
     if (g_vk.qfam == UINT32_MAX) FATAL("no graphics+present queue\n");
     LOG("[vk] using %s, driver %#x\n", g_vk.props.deviceName, g_vk.props.driverVersion);
+    {  // (its memory: the largest heap on the card, for [Graphics] TexturePack = Auto and the menu)
+        VkPhysicalDeviceMemoryProperties mp;
+        vkGetPhysicalDeviceMemoryProperties(g_vk.phys, &mp);
+        for (uint32_t i = 0; i < mp.memoryHeapCount; i++)
+            if ((mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && mp.memoryHeaps[i].size > g_gpu_vram)
+                g_gpu_vram = mp.memoryHeaps[i].size;
+        g_gpu_integrated = g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        snprintf(g_gpu_name, sizeof g_gpu_name, "%s", g_vk.props.deviceName);
+        LOG("[vk] graphics memory %.1f GB%s\n", g_gpu_vram / 1073741824.0, g_gpu_integrated ? " (shared)" : "");
+    }
 }
 
 // [Graphics] CompatibilityMode (off by default; MHGU_COMPAT=0|1): for drivers that lose the device on what other GPUs
@@ -440,7 +455,7 @@ static void create_device(void) {
     if (g_config.fsr && !g_vk.api11) {  // FSR: its shaders write images declared without a format, and have 16-bit float variants
         b->shaderStorageImageWriteWithoutFormat = g_vk.fsr_storage_wo_format = h->shaderStorageImageWriteWithoutFormat;
         b->shaderStorageImageReadWithoutFormat = h->shaderStorageImageReadWithoutFormat;
-        // (both, or neither; MHGU_FSR_FP16=0: neither, FSR's 32-bit float shaders, issue #529's RADV static)
+        // (both, or neither; MHGU_FSR_FP16=0: neither, FSR's 32-bit float shaders, for A/B tests)
         bool fp16_off = getenv("MHGU_FSR_FP16") && !atoi(getenv("MHGU_FSR_FP16"));
         f12.shaderFloat16 = b->shaderInt16 = g_vk.fsr_fp16 = f12_have.shaderFloat16 && h->shaderInt16 && !fp16_off;
         if (g_config.framegen) {  // FG (framegen.c): its shaders also use subgroup operations and more storage formats
@@ -1500,16 +1515,23 @@ void backend_present(NvnTexture *t) {
             LOG("[dump] frame %d done\n", g_dump_frame);
             if (--left > 0) { g_dump_frame++; g_dump_no = 0; }
             else g_dump_active = 0;
-        } else if (g_dump_request) { left = g_dump_request; g_dump_request = 0; g_dump_no = 0; g_dump_frame = 0; g_dump_active = 1; }
+        } else if (g_dump_request) { left = g_dump_request; g_dump_request = 0; g_dump_no = 0; g_dump_frame = 0; g_dump_active = 1;
+            { void chardump_log(void); chardump_log(); }  // (hle/chardump.c)
+        }
     }
     {   // (debug) MHGU_CONTROL "hudtrace": the next whole frame's HUD quads (exec.c cbuf_info)
         extern volatile int g_hudtrace_active, g_hudtrace_request;
         if (g_hudtrace_active) { LOG("[hud] frame done\n"); g_hudtrace_active--; }  // (2: the frame recorded next may run late)
         else if (g_hudtrace_request) { g_hudtrace_request = 0; g_hudtrace_active = 2; }
     }
+#ifdef MHGU_SCENE_EFFECTS
+    // Same render owner and vk_lock as scene recording. Menus may never open a 3D pass.
+    scene_effects_submitted(vk_completed_seq);
+#endif
     { void vk_gpuprof_frame(void); vk_gpuprof_frame(); }  // (debug) MHGU_CONTROL "gpuprof"
     { void menulearn_frame(void); menulearn_frame(); }  // (the frame's HUD pieces: runtime/menulearn.c)
     { void prompts_frame(void); prompts_frame(); }  // (keyboard and mouse button glyphs: runtime/hle/prompts.c)
+    buttonicons_frame();  // (the game's button prompts, painted again when their setting changed)
     vk_unlock();
     static int fps = -1;
     if (fps < 0) fps = getenv("MHGU_FPS") != NULL;
@@ -1540,9 +1562,16 @@ static void exit_handler(void) {
     }
     if (g_vk.dev) {
         vk_fg_flush();
-        if (vk_fg_idle()) vkDeviceWaitIdle(g_vk.dev);  // (else the pacer is inside a present: the queue is not ours)
+        if (vk_fg_idle()) {  // (else the pacer owns the queue)
+#ifdef MHGU_SCENE_EFFECTS
+            if (vkDeviceWaitIdle(g_vk.dev) == VK_SUCCESS && !vk_held) scene_effects_idle();
+#else
+            vkDeviceWaitIdle(g_vk.dev);
+#endif
+        }
         pipeline_cache_save();
     }
+    handshake_shutdown();  // (close the B4-min handshake's virtual UDP socket; a later report formats handshake:null)
     runtime_mods_shutdown();  // (close Lua states, clear RM hook bits; before the engine modules)
     engine_modules_shutdown();  // (its own atexit handler was registered before this one, so it would never run)
     fflush(stdout);
@@ -1649,7 +1678,8 @@ void backend_init(void) {
 // prewarm: seconds of a black window, more on a first run or a slow PC) a thread of its own presents the window image
 // with the overlay's loading indicator (runtime/overlay.cpp overlay_loading), about 30 times a second, between the
 // game's submissions (under the Vulkan lock; backend_execute submits all it records). Its frames are not counted as
-// the game's (g_frames: MHGU_SHOT_AT, the control file's frame counts). MHGU_NO_LOADING_SCREEN=1: none.
+// the game's (g_frames: MHGU_SHOT_AT, the control file's frame counts). MHGU_NO_LOADING_SCREEN=1: none. On Android
+// backend_init comes with the mods (services/fs.c), or at the game's nvnDeviceInitialize without any.
 static void *loading_thread(void *arg) {
     (void)arg;
     while (!SDL_GetAtomicInt(&vk_up)) SDL_Delay(20);  // (Android: the game's thread starts the renderer)
@@ -1662,7 +1692,7 @@ static void *loading_thread(void *arg) {
             OverlayTarget ot = {g_vk.inst, g_vk.phys, g_vk.dev, g_vk.qfam, g_vk.queue, g_vk.pcache, sc_pass,
                                 g_vk.sc_extent.width, g_vk.sc_extent.height};
             overlay_loading(vk_cmd(), &ot);
-            frame_end(NULL, false, false);
+            if (frame_end(NULL, false, false) && romfs_mods_progress(NULL, NULL)) vk_driver_mods(true);
             n++;
         }
         vk_unlock();

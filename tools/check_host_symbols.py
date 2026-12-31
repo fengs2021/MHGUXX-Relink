@@ -5,7 +5,7 @@ Eden Browser (external tester mod by another author, based on the Runtime Mods n
 symbol table instead of hard-coding offsets, so it keeps working when the host is relinked. It does require these
 symbol names, their section kinds, and some structure sizes to stay stable. Run this on the Windows artifact:
 
-    python tools/check_host_symbols.py build/mhguxx-relink.exe
+    python tools/check_host_symbols.py build/mhguxx-relink.exe [--effects=0|--effects=1]
 
 It reproduces the checks in EdenBrowser-0.6.0 `source/symbols.h` for the documented symbol list and also checks that
 the exported functions it resolves via GetProcAddress are present. Exit code 0 = compatible, 1 = a symbol changed.
@@ -54,13 +54,17 @@ EXPORTS = ["runtime_mods_init", "runtime_mods_frame", "runtime_mods_shutdown", "
            "hle_lookup_impl", "hle_register",
            "rm_native_guest_callback_add", "rm_native_call_f32_get", "rm_native_call_f32_set", "rm_native_call_f64_get", "rm_native_call_f64_set",
            "rm_native_panel_focus_v1", "rm_native_forge_v1", "rm_native_content_query_v1", "rm_native_content_claim_v1", "rm_native_content_meta_set_v1", "rm_native_instance_v1",
-           "rm_native_forge_content_v1", "rm_native_register_content_v1", "rm_native_register_style_module_v1", "rm_native_register_controller_v1"]
+           "rm_native_forge_content_v1", "rm_native_register_content_v1", "rm_native_register_style_module_v1", "rm_native_register_controller_v1",
+           "rm_native_style_query_v1", "rm_native_style_filter_v1",
+           "rm_native_town_query_v1", "rm_native_town_request_v1"]
 
 EXPORTS.append("rm_native_hit_detail_v1")
 EXPORTS.append("rm_native_monster_observation_v1")
 EXPORTS.append("rm_native_ui_font_v1")
 EXPORTS.append("rm_native_render_v1")
 EXPORTS.append("rm_native_net_ldn_v1")
+EXPORTS.append("rm_native_net_ldn_status_v1")
+EXPORTS.append("rm_native_quest_party_v1")
 EXPORTS.append("rm_native_proxy_v1")
 EXPORTS.append("rm_native_call_v1")
 EXPORTS.append("rm_native_touch_button_v2")
@@ -69,7 +73,10 @@ EXPORTS.extend(["rm_native_monster_action_v1", "rm_native_monster_action_state_v
                 "rm_native_monster_op_v1", "rm_native_monster_trace_v1", "rm_native_monster_world_v1", "rm_native_monster_combat_v1",
                 "rm_native_monster_pose_v1"])
 EXPORTS += ["rm_native_guest_arena_stats", "rm_native_query_interface",
-            "rm_native_shared_key_v1", "rm_native_catalog_v1", "rm_native_register_monsters_v1", "rm_native_register_monsters_v2", "rm_native_pcm_v1"]
+            "rm_native_shared_key_v1", "rm_native_catalog_v1", "rm_native_register_monsters_v1", "rm_native_register_monsters_v2", "rm_native_pcm_v1",
+            "rm_native_guest_call_raw_v1", "rm_native_call_frame_v1"]
+# v18 readiness/state independent exports (host readiness queries; not table slots).
+EXPORTS += ["rm_mod_ready_v1", "rm_mod_state_v1"]
 
 
 class PE:
@@ -153,8 +160,19 @@ class PE:
         return names
 
 
+# Optional symbols are deliberately separate from Eden's required EXPORTS.
+EFFECTS_EXPORTS = {
+    "fxlab8_bank", "fxlab8_status", "fxlab8_tick",
+    "fxlab8_play", "fxlab8_edit", "fxlab8_poll",
+    "fxlab8_release", "fxlab19_dependency", "fxlab19_cue",
+    "fxlab20_play", "fxlab20_inputs", "fxlab20_trigger",
+    "fxlab21_get", "fxlab22_get", "fxlab25_play",
+    "fxlab30_transform", "fxlab67_bank", "rm_native_effects_v1",
+}
+
+
 def main(argv):
-    if len(argv) != 2:
+    if len(argv) not in (2, 3) or (len(argv) == 3 and argv[2] not in ("--effects=0", "--effects=1")):
         print(__doc__.strip(), file=sys.stderr)
         return 2
     data = open(argv[1], "rb").read()
@@ -186,6 +204,14 @@ def main(argv):
         else:
             resolved[name] = matches[0]
     exports = pe.exports()
+    if len(argv) == 3:
+        expected = argv[2] == "--effects=1"
+        for name in sorted(EFFECTS_EXPORTS):
+            if (name in exports) != expected:
+                errors.append(("missing effects export: " if expected else "unexpected effects export: ") + name)
+        if not errors:
+            print("host-symbols: %d effects exports %s" %
+                  (len(EFFECTS_EXPORTS), "present" if expected else "absent"))
     for nm in EXPORTS:
         if nm not in exports:
             errors.append("missing export: %s" % nm)

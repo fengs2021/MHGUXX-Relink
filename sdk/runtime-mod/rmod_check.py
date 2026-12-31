@@ -1,6 +1,13 @@
 #!/usr/bin/env python3
 """Static checker for MHGUXX-Relink Runtime Mods (Phase 1.5: trust model, dependencies, Lua + native).
 
+Checks manifest fields, `[mod] provides` aliases, v18 capability requirements (`requires_capabilities` /
+`optional_capabilities`), the six dependency/conflict sections (required/optional/conflicts/recommends/
+suggests/soft_conflicts), load order and load-order/alias cycles.
+Advisory-tier findings ([recommends], [suggests], [soft_conflicts]) and capability advisory findings (unknown
+IDs, reserved or version-mismatched capabilities) are reported as warnings; only hard manifest/dependency/
+conflict/cycle/capability-syntax problems are errors.
+
 Usage: rmod_check.py [-q] MOD_DIR [MOD_DIR...]
 Exit status: 0 no errors (warnings allowed), 1 errors, 2 usage/I/O.
 """
@@ -13,11 +20,12 @@ LANGS = ("en", "es", "zh", "ko", "ja", "fr", "de", "ru")
 KNOWN_API = {
     "api_version", "log", "notify", "setting_bool", "setting_int", "setting_choice", "setting_text",
     "setting_float", "setting_action", "config_get_bool", "config_get_int", "config_get_choice",
-    "config_get_text", "config_get_float", "hook", "hook_remove", "hook_insn", "insn_remove", "insn_skip", "event", "event_remove", "call_arg",
+    "config_get_text", "config_get_float", "hook", "style_query", "style_filter", "hook_remove", "hook_insn", "insn_remove", "insn_skip", "event", "event_remove", "call_arg",
     "ui_panel", "ui_page", "ui_remove", "ui_text", "ui_button", "ui_checkbox", "ui_slider", "ui_input", "ui_select",
     "ui_table", "ui_tree", "ui_tree_end",
     "call_set_arg", "call_result", "call_set_result", "call_next", "call_skip", "guest_read_u32",
-    "guest_write_u32", "guest_read_bytes", "guest_write_bytes", "guest_call", "guest_call_fp", "hit_context", "guest_alloc", "guest_free", "guest_exec", "guest_scan", "point_addr",
+    "call_arg_vfp", "call_set_arg_vfp", "call_result_vfp", "call_set_result_vfp",
+    "guest_write_u32", "guest_read_bytes", "guest_write_bytes", "guest_call", "guest_call_fp", "guest_call_raw", "call_point_raw", "hit_context", "guest_alloc", "guest_free", "guest_exec", "guest_scan", "point_addr",
     "asset_read", "asset_list", "shared_set", "shared_get", "shared_delete", "shared_exists", "shared_keys", "data_list", "romfs_list", "save_read", "save_write", "save_delete", "save_exists",
     "save_tx_begin", "save_tx_write", "save_tx_delete", "save_tx_commit", "save_tx_discard", "save_tx_status", "save_tx_recover",
     "data_read", "data_write", "data_delete", "data_exists", "romfs_read", "romfs_exists", "ui_font", "ui_font_raw", "ui_font_use", "ui_texture", "ui_texture_raw", "ui_texture_destroy", "ui_image", "ui_image_at", "ui_space",
@@ -66,7 +74,7 @@ KNOWN_API = {
     "guest_arena_stats", "input_down", "input_key_pressed", "input_mouse", "input_mouse_free", "input_pressed",
     "input_released", "input_sticks", "input_touch", "keybind_get", "keybind_mod", "keybind_rows", "keybind_set",
     "net_accept", "net_close", "net_recv", "net_recvfrom", "net_resolve", "net_send", "net_sendto",
-    "net_tcp_connect", "net_tcp_listen", "net_udp_open", "net_ldn_open", "net_ldn_send", "net_ldn_sendto", "net_ldn_recv", "net_ldn_close", "proxy_create", "proxy_ready", "proxy_model", "proxy_draw", "proxy_destroy", "call_point", "shader_override", "shader_patch", "shader_clear", "touch_button_add", "touch_button_set", "touch_button_remove", "touch_button_state", "touch_points", "touch_events", "nvn_draw", "nvn_draws", "pcm_v1",
+    "net_tcp_connect", "net_tcp_listen", "net_udp_open", "quest_party", "net_ldn_status", "net_ldn_open", "net_ldn_send", "net_ldn_sendto", "net_ldn_recv", "net_ldn_close", "proxy_create", "proxy_ready", "proxy_model", "proxy_draw", "proxy_destroy", "call_point", "shader_override", "shader_patch", "shader_clear", "touch_button_add", "touch_button_set", "touch_button_remove", "touch_button_state", "touch_points", "touch_events", "nvn_draw", "nvn_draws", "pcm_v1",
     "register_monsters_v2", "scene_atlas_v1", "scene_submit_v1", "setting_locale", "ui_panel_focus",
     "monster_observation_v1", "monster_cue_v1", "monster_spatial_v1",
     "monster_action_v1", "monster_action_state_v1", "monster_trace_v1", "monster_world_v1", "monster_combat_v1", "monster_pose_v1",
@@ -112,13 +120,34 @@ KNOWN_API = {
     "SCENE_VERSION_V1", "SCENE_ADDITIVE_V1", "SCENE_RADIAL_V1",
     "SCENE_TEXTURED_V1", "SCENE_MAX_SIDE_V1", "SCENE_MAX_VERTICES_V1", "SCENE_DEPTH_FADE_V1",
     "SCENE_SOFT_EDGE_V1",
-    "mod_loaded", "mod_version", "BEFORE", "AROUND", "AFTER", "REPLACE", "OVERRIDE",
+    "mod_loaded", "mod_version", "capability", "capability_flags", "stage", "mod_ready", "mod_state", "on_stage",
+    "stage_hook_remove", "BEFORE", "AROUND", "AFTER", "REPLACE", "OVERRIDE",
 }
 EVENTS = {"host.frame", "host.settings_save", "game.update", "game.hit", "game.monster.apply", "game.monster.aggro",
           "game.reaction.rank", "game.net.action", "game.equip.lookup", "game.hit.damage", "game.hit.settle",
           "game.equip.icon_rect", "game.equip.icon_set"}
 PAGES = {"display", "graphics", "controls", "multiplayer", "network", "friends", "misc", "mods", "cheats", "menu"}
-KNOWN_SECTIONS = {"mod", "dependencies", "optional_dependencies", "conflicts", "load_order"}
+DEP_SECTIONS = ("dependencies", "optional_dependencies", "conflicts", "recommends", "suggests", "soft_conflicts")
+DEP_SECTIONS_SET = set(DEP_SECTIONS)
+KNOWN_SECTIONS = {"mod", "load_order"} | DEP_SECTIONS_SET
+MOD_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,48}")
+MAX_DEPS = 32
+MAX_PROVIDES = 16
+MAX_ORDER = 16
+MAX_CAPABILITIES = 16
+# v18 capability table (runtime/mod_capabilities.h): id -> (name, capability_version provided by this host;
+# 0 = reserved/proposed placeholder, not supported). 0x0006 content32.catalog is provided since U28a (8
+# catalog-only kinds, host-side u32 IDs; v1). Only render.effects is dynamic at runtime (v1/experimental on
+# hosts that export rm_native_effects_v1; 0/0 otherwise).
+CAPABILITIES = {
+    0x0001: ("lifecycle", 1),
+    0x0002: ("environment", 1),
+    0x0003: ("content32", 0),
+    0x0004: ("icon16", 0),
+    0x0005: ("render.effects", 1),
+    0x0006: ("content32.catalog", 1),
+}
+CAPABILITY_NAMES = ", ".join(f"0x{cid:04x} {name}" for cid, (name, _v) in CAPABILITIES.items())
 REQUIRED = ("id", "name", "version", "kind", "api", "game")
 
 
@@ -283,6 +312,106 @@ def range_valid(rng: str) -> tuple[bool, str]:
         return False, str(e)
 
 
+def _version_in_range(version: str, rng: str) -> bool:
+    """range_matches that treats an invalid/missing version as a non-match instead of raising."""
+    try:
+        return range_matches(version, rng)
+    except ValueError:
+        return False
+
+
+def parse_provides(value: str) -> list[str]:
+    """Split a `[mod] provides = a, b` value the same way the loader does (comma/space/tab separated)."""
+    return [tok for tok in re.split(r"[\s,]+", (value or "").strip()) if tok]
+
+
+_CAP_ID_PREFIX_RE = re.compile(r"0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*")
+_CAP_VER_RE = re.compile(r"[0-9]+\Z")
+
+
+def parse_capability_token(tok: str) -> tuple[int, int, str | None]:
+    """Parse one capability token `ID[@MIN_VERSION]` the way the C loader does.
+
+    ID follows the loader's `strtoul(token, &end, 0)`: `0x`/`0X` hex, leading-zero octal, or decimal, in
+    1..0xffffffff (0 is invalid). A numeric prefix followed by anything other than `@...` is a bad token.
+    `@MIN_VERSION` is decimal 1..0xffffffff, default 1. Returns (capability_id, min_version, error).
+    """
+    m = _CAP_ID_PREFIX_RE.match(tok)
+    if not m:
+        return 0, 0, f"bad capability id '{tok}' (expected 0x.... or decimal)"
+    body, rest = m.group(0), tok[m.end():]
+    if body[:2] in ("0x", "0X"):
+        base = 16
+    elif len(body) > 1 and body[0] == "0":
+        base = 8
+    else:
+        base = 10
+    cap_id = int(body, base)
+    if cap_id == 0 or cap_id > 0xFFFFFFFF:
+        return 0, 0, f"bad capability id '{tok}' (expected 0x.... or decimal)"
+    min_version = 1
+    if rest.startswith("@"):
+        ver_text = rest[1:]
+        if not _CAP_VER_RE.fullmatch(ver_text) or not 1 <= int(ver_text) <= 0xFFFFFFFF:
+            return 0, 0, f"bad capability version in '{tok}' (expected id@N)"
+        min_version = int(ver_text)
+    elif rest:
+        return 0, 0, f"bad capability token '{tok}'"
+    return cap_id, min_version, None
+
+
+def _check_capability_list(mf: dict[str, str], key: str, errors: list[str], warnings: list[str]) -> list[tuple[int, int]]:
+    """Validate one `[mod] requires_capabilities` / `optional_capabilities` list (loader-aligned).
+
+    Structure problems are errors (empty list, >16 entries, bad token/version, duplicate ID); unknown IDs,
+    reserved placeholders (0x0003/0x0004) and @min_version above this host's capability version are warnings.
+    """
+    if key not in mf:
+        return []
+    tokens = parse_provides(mf.get(key, ""))
+    entries: list[tuple[int, int]] = []
+    if not tokens:
+        errors.append(f"mod.ini: [mod] {key} is empty")
+        return entries
+    if len(tokens) > MAX_CAPABILITIES:
+        errors.append(f"mod.ini: too many [mod] {key} entries ({len(tokens)}; max {MAX_CAPABILITIES})")
+    required = key == "requires_capabilities"
+    seen: set[int] = set()
+    for tok in tokens:
+        cap_id, min_version, why = parse_capability_token(tok)
+        if why:
+            errors.append(f"mod.ini: [mod] {key} has {why}")
+            continue
+        if cap_id in seen:
+            errors.append(f"mod.ini: [mod] {key} has duplicate capability id 0x{cap_id:04x}")
+            continue
+        seen.add(cap_id)
+        entries.append((cap_id, min_version))
+        info = CAPABILITIES.get(cap_id)
+        if info is None:
+            if required:
+                warnings.append(f"mod.ini: [mod] {key} references unknown capability id 0x{cap_id:04x} "
+                                f"(loads only on hosts that provide it; known: {CAPABILITY_NAMES})")
+            else:
+                warnings.append(f"mod.ini: [mod] {key} references unknown capability id 0x{cap_id:04x} "
+                                f"(ignored on hosts that do not provide it; known: {CAPABILITY_NAMES})")
+        elif min_version > info[1]:
+            what = (f"reserved capability 0x{cap_id:04x} ({info[0]})" if info[1] == 0
+                    else f"capability 0x{cap_id:04x} ({info[0]})")
+            if required:
+                warnings.append(f"mod.ini: [mod] {key} needs {what} @{min_version}, "
+                                f"this host provides v{info[1]} (mod fails to load here)")
+            else:
+                warnings.append(f"mod.ini: [mod] {key} needs {what} @{min_version}, "
+                                f"this host provides v{info[1]} (unavailable here; optional, the mod should degrade)")
+    return entries
+
+
+def _split_order(value: str) -> list[str]:
+    """Split a `[load_order] after/before = a, b` value the same way the loader does."""
+    return [tok for tok in re.split(r"[\s,]+", (value or "").strip()) if tok]
+
+
 def strip_lua(src: str) -> str:
     """Blank out Lua comments and string literals so identifier/API checks do not see prose."""
     out = []
@@ -352,6 +481,9 @@ def parse_ini_sections(text: str) -> tuple[dict[str, dict[str, str]], list[str]]
         if not k:
             problems.append(f"line {lineno}: empty key")
             continue
+        # The runtime rejects a second entry for the same target name even inside the same dependency section.
+        if cur in DEP_SECTIONS_SET and k in sections.setdefault(cur, {}):
+            problems.append(f"line {lineno}: duplicate dependency entry '{k}' in [{cur}]")
         sections.setdefault(cur, {})[k] = v
     return sections, problems
 
@@ -406,26 +538,85 @@ def _common_manifest(mod_dir: Path) -> tuple[dict[str, dict[str, str]], list[str
         return {}, ["mod.ini: not valid UTF-8"]
 
 
-def _sibling_versions(mod_dir: Path) -> dict[str, str]:
-    out: dict[str, str] = {}
+def _valid_provides(mf: dict[str, str], self_id: str) -> list[str]:
+    """Valid, de-duplicated, non-self `[mod] provides` aliases from a manifest section."""
+    out: list[str] = []
+    for tok in parse_provides(mf.get("provides", "")):
+        if MOD_ID_RE.fullmatch(tok) and tok != self_id and tok not in out:
+            out.append(tok)
+    return out
+
+
+def _scanned_mod(d: Path) -> tuple[dict[str, dict[str, str]], dict[str, str]] | None:
+    mf = d / "mod.ini"
+    if not mf.is_file():
+        return None
+    try:
+        secs, _ = parse_ini_sections(mf.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, OSError):
+        return None
+    return secs, secs.get("mod", {})
+
+
+def _sibling_info(mod_dir: Path) -> list[dict]:
+    """Sibling mods (excluding mod_dir) with a readable manifest and a valid semver version.
+
+    Only these count as installed targets when resolving dependencies/aliases, mirroring the old
+    `_sibling_versions` behavior (a sibling whose version cannot be parsed is not a usable target).
+    """
+    out: list[dict] = []
     parent = mod_dir.parent
     if not parent.is_dir():
         return out
-    for d in parent.iterdir():
+    for d in sorted(parent.iterdir(), key=lambda p: p.name):
         if not d.is_dir() or d == mod_dir:
             continue
-        mf = d / "mod.ini"
-        if not mf.is_file():
+        scanned = _scanned_mod(d)
+        if scanned is None:
             continue
-        try:
-            secs, _ = parse_ini_sections(mf.read_text(encoding="utf-8"))
-            m = secs.get("mod", {})
-            mid = m.get("id") or d.name
-            v = m.get("version", "")
-            if mid and parse_version(v) is not None:
-                out[mid] = v
-        except (UnicodeDecodeError, OSError):
-            pass
+        _secs, m = scanned
+        mid = m.get("id") or d.name
+        v = m.get("version", "")
+        if not mid or parse_version(v) is None:
+            continue
+        out.append({"dir": d, "id": mid, "version": v, "provides": _valid_provides(m, mid)})
+    return out
+
+
+def _sibling_versions(mod_dir: Path) -> dict[str, str]:
+    return {s["id"]: s["version"] for s in _sibling_info(mod_dir)}
+
+
+def _resident_info(mod_dir: Path) -> dict[str, dict]:
+    """All sibling dirs (including mod_dir) with a readable manifest, keyed by mod id, for cycle analysis.
+
+    Unlike `_sibling_info`, this keeps mods whose version is invalid/missing so the dependency graph
+    matches the previous static graph (which read every parseable sibling mod.ini); edges are still
+    range-filtered so broken-version nodes never satisfy a dependency.
+    """
+    out: dict[str, dict] = {}
+    parent = mod_dir.parent
+    if not parent.is_dir():
+        return out
+    for d in sorted(parent.iterdir(), key=lambda p: p.name):
+        if not d.is_dir():
+            continue
+        scanned = _scanned_mod(d)
+        if scanned is None:
+            continue
+        secs, m = scanned
+        mid = m.get("id") or d.name
+        if not mid:
+            continue
+        lo = secs.get("load_order", {})
+        out[mid] = {
+            "dir": d,
+            "version": m.get("version", ""),
+            "provides": _valid_provides(m, mid),
+            "sections": {sec: dict(secs.get(sec, {})) for sec in DEP_SECTIONS},
+            "after": _split_order(lo.get("after", "")),
+            "before": _split_order(lo.get("before", "")),
+        }
     return out
 
 
@@ -483,6 +674,40 @@ def check_mod(path: str | Path) -> tuple[list[str], list[str]]:
                 errors.append(f"mod.ini: {key} is {len(value)} chars (limit {limit})")
             if any(ord(ch) < 32 for ch in value):
                 errors.append(f"mod.ini: {key} contains control characters")
+
+    # [mod] provides aliases: comma/space/tab separated names [A-Za-z0-9._-]{1,48}; up to 16, unique, not the mod's
+    # own id. Aliases are usable in all six dependency/conflict/advisory sections and [load_order].
+    self_id = mf.get("id") or mod.name
+    self_provides: list[str] = []
+    if "provides" in mf:
+        tokens = parse_provides(mf.get("provides", ""))
+        if not tokens:
+            errors.append("mod.ini: [mod] provides is empty")
+        if len(tokens) > MAX_PROVIDES:
+            errors.append(f"mod.ini: too many [mod] provides aliases ({len(tokens)}; max {MAX_PROVIDES})")
+        seen_provides: set[str] = set()
+        for tok in tokens:
+            if not MOD_ID_RE.fullmatch(tok):
+                errors.append(f"mod.ini: [mod] provides has bad alias '{tok}' (use [A-Za-z0-9._-], up to 48 chars)")
+                continue
+            if tok in seen_provides:
+                errors.append(f"mod.ini: [mod] provides has duplicate alias '{tok}'")
+                continue
+            seen_provides.add(tok)
+            if tok == self_id:
+                errors.append(f"mod.ini: [mod] provides alias '{tok}' duplicates mod id")
+                continue
+            self_provides.append(tok)
+
+    # v18 capability requirements: `[mod] requires_capabilities` / `optional_capabilities`, comma/space/tab
+    # separated `ID[@MIN_VERSION]` tokens (hex 0x.... or decimal), max 16 each. The runtime checks these before
+    # instantiation; here we only validate syntax/structure (errors) and warn about IDs this host cannot satisfy.
+    req_caps = _check_capability_list(mf, "requires_capabilities", errors, warnings)
+    opt_caps = _check_capability_list(mf, "optional_capabilities", errors, warnings)
+    for cap_id, _min_ver in req_caps:
+        if any(cid == cap_id for cid, _v in opt_caps):
+            warnings.append(f"mod.ini: [mod] capability 0x{cap_id:04x} is listed in both requires_capabilities "
+                            "and optional_capabilities (required wins; drop it from optional)")
 
     # entry files
     if kind == "lua":
@@ -599,88 +824,230 @@ def check_mod(path: str | Path) -> tuple[list[str], list[str]]:
                             if (lang, key) not in loc_problems:
                                 warnings.append(f"locale key '{key}' is missing in locales/{lang}.ini")
 
-    # dependencies / conflicts / load order
-    deps = secs.get("dependencies", {})
-    optdeps = secs.get("optional_dependencies", {})
-    conflicts = secs.get("conflicts", {})
+    # dependencies / conflicts / advisories / load order
     order = secs.get("load_order", {})
     for k in order:
         if k not in ("after", "before"):
             errors.append(f"mod.ini: unknown [load_order] key '{k}' (after|before)")
-    siblings = _sibling_versions(mod)
-    self_id = mf.get("id") or mod.name
-    for secname, table, kindname in (("dependencies", deps, "required"), ("optional_dependencies", optdeps, "optional"),
-                                     ("conflicts", conflicts, "conflict")):
-        for dep_id, rng in table.items():
-            if not re.fullmatch(r"[A-Za-z0-9._-]{1,48}", dep_id):
+    sib_list = _sibling_info(mod)
+    sib_by_id = {s["id"]: s for s in sib_list}
+    providers: dict[str, list[dict]] = {}
+    for s in sib_list:
+        for alias in s["provides"]:
+            providers.setdefault(alias, []).append(s)
+
+    def fmt_targets(ts: list[dict]) -> str:
+        return ", ".join(f"{t['id']} {t['version'] or '?'}" for t in ts)
+
+    dep_total = sum(len(secs.get(sec, {})) for sec in DEP_SECTIONS)
+    if dep_total > MAX_DEPS:
+        errors.append(f"mod.ini: too many dependency entries ({dep_total}; max {MAX_DEPS})")
+    seen_targets: dict[str, str] = {}
+    for secname, tier in (("dependencies", "required"), ("optional_dependencies", "optional"),
+                          ("conflicts", "conflict"), ("recommends", "recommends"),
+                          ("suggests", "suggests"), ("soft_conflicts", "soft_conflicts")):
+        table = secs.get(secname, {})
+        for dep_id, rng_raw in table.items():
+            if not MOD_ID_RE.fullmatch(dep_id):
                 errors.append(f"mod.ini: [{secname}] bad mod id '{dep_id}'")
                 continue
-            rng = rng or "*"
+            if dep_id in seen_targets:
+                errors.append(f"mod.ini: duplicate dependency entry '{dep_id}' (in [{seen_targets[dep_id]}] and [{secname}])")
+                continue
+            seen_targets[dep_id] = secname
+            rng = rng_raw or "*"
             ok, why = range_valid(rng)
             if not ok:
                 errors.append(f"mod.ini: [{secname}] bad version range for '{dep_id}' ('{rng}'): {why}")
                 continue
+            hard = tier in ("required", "optional", "conflict")
+            # Self-reference by exact id: error for hard tiers, warning for advisory tiers.
             if dep_id == self_id:
-                errors.append(f"mod.ini: [{secname}] '{dep_id}' refers to this mod itself")
+                msg = f"mod.ini: [{secname}] '{dep_id}' refers to this mod itself"
+                if hard:
+                    errors.append(msg)
+                else:
+                    warnings.append(msg + " (advisory only)")
                 continue
-            if dep_id not in siblings:
-                if kindname == "required":
-                    warnings.append(f"required dependency '{dep_id}' is not in a sibling mod folder (it must be installed; runtime refuses to load without it)")
+            # Self-reference via an alias this mod provides. An exact sibling id always wins over aliases.
+            self_alias = dep_id in self_provides and dep_id not in sib_by_id
+            if self_alias and (tier == "conflict" or not hard):
+                if hard:
+                    errors.append(f"mod.ini: [{secname}] '{dep_id}' refers to this mod itself (alias)")
+                else:
+                    warnings.append(f"mod.ini: [{secname}] '{dep_id}' refers to this mod itself (alias; advisory only)")
                 continue
-            if kindname == "conflict":
-                try:
-                    if range_matches(siblings[dep_id], rng):
-                        errors.append(f"mod.ini: conflicts with sibling '{dep_id}' version {siblings[dep_id]} (range {rng})")
-                except ValueError:
-                    pass
+            exact = sib_by_id.get(dep_id)
+            targets = [exact] if exact is not None else list(providers.get(dep_id, []))
+            if tier == "conflict":
+                if not targets:
+                    continue
+                matching = [t for t in targets if _version_in_range(t["version"], rng)]
+                if exact is not None:
+                    if matching:
+                        errors.append(f"mod.ini: conflicts with sibling '{dep_id}' version {exact['version']} (range {rng})")
+                elif matching:
+                    errors.append(f"mod.ini: conflicts with alias '{dep_id}' (provider {fmt_targets(matching)}, range {rng})")
+                continue
+            if tier in ("required", "optional"):
+                if not targets:
+                    if self_alias:
+                        errors.append(f"mod.ini: [{secname}] '{dep_id}' refers to this mod itself (alias)")
+                    elif tier == "required":
+                        warnings.append(f"required dependency '{dep_id}' is not in a sibling mod folder or provided as an alias (it must be installed; runtime refuses to load without it)")
+                    continue
+                if any(_version_in_range(t["version"], rng) for t in targets):
+                    continue
+                if exact is not None:
+                    errors.append(f"mod.ini: {tier} dependency '{dep_id}' needs {rng}, sibling is {exact['version']}")
+                else:
+                    errors.append(f"mod.ini: {tier} dependency alias '{dep_id}' needs {rng}, providers: {fmt_targets(targets)}")
+                continue
+            if tier == "soft_conflicts":
+                if not targets:
+                    continue
+                matching = [t for t in targets if _version_in_range(t["version"], rng)]
+                if exact is not None:
+                    if matching:
+                        warnings.append(f"mod.ini: [soft_conflicts] conflicts with sibling '{dep_id}' version {exact['version']} (range {rng}); advisory only, runtime warns and continues")
+                elif matching:
+                    warnings.append(f"mod.ini: [soft_conflicts] conflicts with alias '{dep_id}' (provider {fmt_targets(matching)}, range {rng}); advisory only, runtime warns and continues")
+                continue
+            # recommends / suggests: warnings only, never errors.
+            suffix = "(hint; advisory only)" if tier == "suggests" else "(advisory only)"
+            if not targets:
+                warnings.append(f"mod.ini: [{secname}] '{dep_id}' {rng} is not in a sibling mod folder or provided as an alias {suffix}")
+                continue
+            if any(_version_in_range(t["version"], rng) for t in targets):
+                continue
+            if exact is not None:
+                warnings.append(f"mod.ini: [{secname}] '{dep_id}' needs {rng}, sibling is {exact['version']} {suffix}")
             else:
-                try:
-                    if not range_matches(siblings[dep_id], rng):
-                        errors.append(f"mod.ini: {kindname} dependency '{dep_id}' needs {rng}, sibling is {siblings[dep_id]}")
-                except ValueError:
-                    pass
+                warnings.append(f"mod.ini: [{secname}] alias '{dep_id}' needs {rng}, providers: {fmt_targets(targets)} {suffix}")
+
     for k in ("after", "before"):
-        for dep_id in re.split(r"[,\s]+", order.get(k, "")):
-            if dep_id and not re.fullmatch(r"[A-Za-z0-9._-]{1,48}", dep_id):
+        tokens = _split_order(order.get(k, ""))
+        if len(tokens) > MAX_ORDER:
+            errors.append(f"mod.ini: too many [load_order] {k} entries ({len(tokens)}; max {MAX_ORDER})")
+        for dep_id in tokens:
+            if not MOD_ID_RE.fullmatch(dep_id):
                 errors.append(f"mod.ini: [load_order] {k} has bad mod id '{dep_id}'")
 
-    # required-dependency cycle among this mod and its sibling mods (static view only)
-    def reqs_of(d: Path) -> list[str]:
-        try:
-            s, _ = parse_ini_sections((d / "mod.ini").read_text(encoding="utf-8"))
-            return list(s.get("dependencies", {}).keys())
-        except (OSError, UnicodeDecodeError):
-            return []
+    # Dependency/load-order cycle check among this mod and its sibling mods (static view only). The wait graph
+    # mirrors the loader: required/optional edges only to matching versions, [load_order] after/before edges to
+    # every resolved target (exact id wins over alias providers), and `before` makes the target wait for the
+    # declaring mod. A cycle reachable from this mod (including cycles blocking it) is reported with IDs and edges.
+    residents = _resident_info(mod)
+    alias_providers: dict[str, list[str]] = {}
+    for rid, info in residents.items():
+        for alias in info["provides"]:
+            alias_providers.setdefault(alias, []).append(rid)
 
-    graph: dict[str, list[str]] = {}
-    parent = mod.parent
-    if parent.is_dir():
-        for d in parent.iterdir():
-            if d.is_dir() and (d / "mod.ini").is_file():
-                try:
-                    s, _ = parse_ini_sections((d / "mod.ini").read_text(encoding="utf-8"))
-                    mid = s.get("mod", {}).get("id") or d.name
-                    graph[mid] = list(s.get("dependencies", {}).keys())
-                except (OSError, UnicodeDecodeError):
-                    pass
-    if self_id in graph:
+    def resolve_names(name: str, owner: str) -> list[tuple[str, bool]]:
+        """(target id, is_alias) for a dependency/order name; exact sibling id wins, self excluded."""
+        if name in residents:
+            return [] if name == owner else [(name, False)]
+        return [(pid, True) for pid in alias_providers.get(name, []) if pid != owner]
+
+    waits: dict[str, list[tuple[str, str]]] = {rid: [] for rid in residents}
+    and_wait: dict[str, set[str]] = {rid: set() for rid in residents}  # after targets + `before` declarers
+    or_wait: dict[str, list[set[str]]] = {rid: [] for rid in residents}  # one group per required/optional entry
+    for rid, info in residents.items():
+        own = info["sections"]
+        for sec, verb in (("dependencies", "requires"), ("optional_dependencies", "optional")):
+            for name, raw_rng in own.get(sec, {}).items():
+                if name == rid or not MOD_ID_RE.fullmatch(name):
+                    continue
+                rng = raw_rng or "*"
+                ok, _why = range_valid(rng)
+                if not ok:
+                    continue
+                matching = [(tid, is_alias) for tid, is_alias in resolve_names(name, rid)
+                            if _version_in_range(residents[tid]["version"], rng)]
+                if matching:
+                    or_wait[rid].append({tid for tid, _ in matching})
+                for tid, is_alias in matching:
+                    desc = f"{rid} {verb} alias '{name}' -> {tid}" if is_alias else f"{rid} {verb} {tid}"
+                    waits[rid].append((tid, desc))
+        for name in info["after"]:
+            if not MOD_ID_RE.fullmatch(name):
+                continue
+            for tid, is_alias in resolve_names(name, rid):
+                and_wait[rid].add(tid)
+                desc = f"{rid} after alias '{name}' -> {tid}" if is_alias else f"{rid} after {tid}"
+                waits[rid].append((tid, desc))
+        for name in info["before"]:
+            if not MOD_ID_RE.fullmatch(name):
+                continue
+            for tid, is_alias in resolve_names(name, rid):
+                and_wait[tid].add(rid)
+                desc = f"{rid} before alias '{name}' -> {tid}" if is_alias else f"{rid} before {tid}"
+                waits[tid].append((rid, desc))
+
+    # Nodes that can be ordered/started, mirroring the loader: an entry waits for every after/before target, and
+    # for each required/optional entry it waits until at least one matching provider is ready (exact id or any
+    # matching alias provider) -- so a second matching provider that depends back on the dependent does not create
+    # a false cycle while another matching provider can load first.
+    ready: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for rid in residents:
+            if rid in ready:
+                continue
+            if and_wait[rid] - ready:
+                continue
+            if any(not (grp & ready) for grp in or_wait[rid]):
+                continue
+            ready.add(rid)
+            changed = True
+    pending = set(residents) - ready
+
+    if self_id in pending:
         seen_cycle: set[str] = set()
+        explored: set[str] = set()
         stack: list[str] = []
+
+        def edge_desc(u: str, v: str) -> str | None:
+            for nxt, desc in waits.get(u, []):
+                if nxt == v:
+                    return desc
+            return None
 
         def dfs(node: str) -> None:
             stack.append(node)
-            for nxt in graph.get(node, []):
+            for nxt, _desc in waits.get(node, []):
                 if nxt == node:
                     continue
                 if nxt in stack:
-                    cyc = stack[stack.index(nxt):] + [nxt]
-                    key = " -> ".join(cyc)
-                    if key not in seen_cycle and self_id in cyc:
-                        seen_cycle.add(key)
-                        errors.append(f"mod.ini: dependency cycle: {key}")
-                elif nxt in graph:
+                    idx = stack.index(nxt)
+                    cyc_nodes = stack[idx:]
+                    rot = min(range(len(cyc_nodes)), key=lambda i: cyc_nodes[i])
+                    key = " -> ".join(cyc_nodes[rot:] + cyc_nodes[:rot])
+                    if key in seen_cycle:
+                        continue
+                    seen_cycle.add(key)
+                    if idx == 0:
+                        path = " -> ".join(cyc_nodes + [cyc_nodes[0]])
+                        edges: list[str] = []
+                    else:
+                        path = " -> ".join(stack + [nxt])
+                        edges = []
+                        for u, v in zip(stack[:idx + 1], stack[1:idx + 1]):
+                            desc = edge_desc(u, v)
+                            if desc and desc not in edges:
+                                edges.append(desc)
+                    cset = set(cyc_nodes)
+                    for u in cyc_nodes:
+                        for v, desc in waits.get(u, []):
+                            if v in cset and desc not in edges:
+                                edges.append(desc)
+                    detail = f" ({'; '.join(edges)})" if edges else ""
+                    errors.append(f"mod.ini: dependency cycle: {path}{detail}")
+                elif nxt in pending and nxt not in explored:
                     dfs(nxt)
             stack.pop()
+            explored.add(node)
 
         dfs(self_id)
 

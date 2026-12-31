@@ -61,6 +61,7 @@ Issue](https://github.com/MHRelink/MHGUXX-Relink/issues/new/choose) mit deiner `
 | **Föderierte Hub-Server** | Der Hub-Server kommt als originale Go-Implementierung sowie als **MHGF v3**-Föderations-Implementierungen in Go, Python und Rust, um Hubs über Server hinweg per TLS mit signierten Server-Ankündigungen und direkten/relayten Peers zu verbinden: [server/README.md](server/README.md), [docs/FEDERATION.md](docs/FEDERATION.md) |
 | **Mehrspieler-Optionen** | Kleine Monster werden zwischen Spielern synchronisiert, Monster-HP optional nach Spielerzahl skaliert, Dorfquests sind in Mehrspieler-Hubs spielbar, Anrechnung von Urgent- und Deviant-Quests für alle. **Mid-Join** (von XTH übernommen): Spieler, die bereits zusammen in einem Raum sind, können über die Seite Network in den Einstellungen einer bereits laufenden Quest beitreten (siehe [docs/MIDJOIN.md](docs/MIDJOIN.md)) |
 | **Komfortfunktionen** | Nicht überspringbare Zwischensequenzen mit A vorspulen, ein PC-Einstellungsmenü im Spiel (F1 oder `Plus`+`Minus`), Discord Rich Presence |
+| **Später Beitritt (Late join)** | Experimentell: Einer Quest in einem Hub kann auch nach dem Aufbruch ihres Hosts beigetreten werden, wenn jeder Jäger in ihr die Option aktiviert hat (Emulator-Spieler in einem Crossplay-Hub brauchen das [Late-Join-Plugin](https://github.com/Huss3A/MHGU-LateJoin)). Die Questtafel zeigt an, welchen beigetreten werden kann. |
 | **Lag-Kompensation** | Netzwerk-Korrekturen und verbessertes Netcode, ähnlich wie bei neueren Monster-Hunter-Spielen. |
 | **Eigene Treiber (Android)** | Der Android-Tab der Einstellungen lässt das Spiel auf einem Vulkan-Treiber laufen, den du mitbringst (zum Beispiel einen Mesa-Turnip-Build): `drivers/`-Ordner, `.zip`-Import, Systemtreiber, wenn keiner gewählt ist. Details: [docs/CUSTOM-DRIVERS.md](docs/CUSTOM-DRIVERS.md) |
 | **Mods** | Fast alle Mods, die auf Emulatoren funktionieren, funktionieren auch hier. Unterstützt außerdem nativ Forge-Plugins ([Mods](#mods))! |
@@ -70,7 +71,7 @@ Issue](https://github.com/MHRelink/MHGUXX-Relink/issues/new/choose) mit deiner `
 
 ## Voraussetzungen
 
-- Betriebssystem: Windows 10/11 64-Bit oder Linux 64-Bit mit glibc 2.39 oder neuer. Die folgenden Linux-Distributionen sind bekannt dafür, zu funktionieren (Vulkan-Unterstützung erforderlich):
+- Betriebssystem: Windows 7 oder neuer 64-Bit oder Linux 64-Bit mit glibc 2.39 oder neuer. Die folgenden Linux-Distributionen sind bekannt dafür, zu funktionieren (Vulkan-Unterstützung erforderlich):
     - Ubuntu 24.04
     - Linux Mint 22
     - Debian 13
@@ -341,6 +342,7 @@ Diese brauchen einen Hub-Server, der sie kennt (der Standard-Server tut das). Im
 - **Friend requests** (Standard: On): Eine Anfrage, die du ablehnst, bleibt abgelehnt, bis du das Spiel neu startest, es sei denn, du fügst diesen Spieler selbst hinzu. Schalte es aus, um gar keine Anfragen zu bekommen; dein friend code wird dann auch nicht in Hubs geteilt, und du kannst andere weiterhin per Code hinzufügen.
 - **Remove friends**: Ein Freund, den du entfernst, wird in einer Liste entfernter Freunde (in `friends.txt`) geführt, sodass seine Anfragen nicht wiederkommen, bis du ihn selbst wieder hinzufügst; und sein Spiel streicht dich ebenfalls aus seiner Liste (bei einem aktuellen Hub-Server).
 - **Discord**: Mit aktiviertem Rich Presence können Freunde auf Discord „Join“ in deinem Profil nutzen, während du in einem Hub mit freien Plätzen bist.
+- **Letzte Spieler**: `recent-players.txt` im Speicherordner listet die Jäger, die du in Hubs getroffen hast: Uhrzeit, Friend Code und Name, die neuesten am Ende. So findest du jemanden nach dem Verlassen (oder einem Absturz) wieder. Spieler auf Emulatoren und mit deaktivierten **Freundschaftsanfragen** stehen nicht darin. Veröffentliche die Datei nicht: Sie enthält die Friend Codes anderer Leute.
 - Dein friend code und deine Freundesliste werden im Spielstand-Ordner (`friends-id.bin`, `friends.txt`) gespeichert, nicht in `mhguxx-relink.ini`, sodass das Teilen deiner Einstellungen sie niemals mitteilt. Behalte `friends-id.bin`, wenn du deine Spielstände verschiebst, um deinen friend code zu behalten.
 
 ### Crossplay mit Emulatoren (experimentell)
@@ -506,7 +508,8 @@ Der Build recompiliert den Spielcode aus deiner eigenen Kopie des Spiels. Nichts
      mingw-w64-ucrt-x86_64-clang mingw-w64-ucrt-x86_64-lld mingw-w64-ucrt-x86_64-pkgconf \
      mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-libusb mingw-w64-ucrt-x86_64-shaderc \
      mingw-w64-ucrt-x86_64-nasm mingw-w64-ucrt-x86_64-vulkan-headers mingw-w64-ucrt-x86_64-vulkan-loader \
-     mingw-w64-ucrt-x86_64-vulkan-memory-allocator
+     mingw-w64-ucrt-x86_64-vulkan-memory-allocator \
+     mingw-w64-ucrt-x86_64-opus
    ```
 
    FFmpeg (für die Filme des Spiels) ist nicht installiert: Der erste Build lädt seinen Quellcode herunter und baut den kleinen Teil, den die
@@ -670,7 +673,7 @@ Windows-Checkout gebaut werden, in eigene Ordner, damit der Windows-Build unber�
 ```bash
 pacman -Syu --needed make git clang lld python rust cmake vulkan-headers vulkan-icd-loader nasm vulkan-swrast \
     libx11 libxcursor libxext libxfixes libxi libxrandr libxss libxtst wayland wayland-protocols libxkbcommon \
-    libdecor pipewire libpulse alsa-lib systemd-libs dbus libusb rust
+    libdecor pipewire libpulse alsa-lib systemd-libs dbus libusb rust opus
 mkdir -p /usr/local/include/vma && cp /mnt/c/msys64/ucrt64/include/vma/vk_mem_alloc.h /usr/local/include/vma/
 make -j16 B=build-linux O=obj-linux     # in the repository, under /mnt/c/...
 ```

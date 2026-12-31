@@ -1,16 +1,29 @@
-# Runtime Mods Native API：后续 ABI 兼容方案（v17 → v18+）
+# Runtime Mods Native API：后续 ABI 兼容方案（v17 冻结 → v18 已定义）
 
 面向：准备把「凌光盾斧」迁到 Runtime Mods、并新增通用 Native API 的贡献者；以及后续所有改
 `runtime/mod_native.h` 的提交。**目标：新增能力不破坏已有原生插件**（Anime Toon 10.x、Eden Browser 0.6.x、
 现有 v13/v17 原生模组），也不让贡献者被迫做 Anime Toon 那种“手工分段拷贝”。
 
+> **2026-12-31 更新**：V18 已按 issue #85 协商结果定稿（方案 B，先落 B1.1）：`RM_NATIVE_API_VERSION=18`、
+> `sizeof(RmHostApi)=1016`（v17 前缀 992 B + 追加 `capability_query`/`lifecycle_register`/`environment_get` 三指针），
+> 并新增能力查询、生命周期阶段/就绪、环境查询与 manifest 能力协商；**U28a（catalog-only 32-bit 内容 ID，2026-12-31）**
+> 独立交付且**不改 ABI/表布局/导出数**（`0x0006 content32.catalog` 改为 1/1）。**v17 992 B 与 v13 944 B 视图/偏移保持冻结**。
+> 精确布局、能力 ID、协商矩阵与失败用例见本文「**V18 表（2026-12-31，B1.1）**」节与
+> [`RUNTIME-MODS-ABI-V18-RFC.md`](RUNTIME-MODS-ABI-V18-RFC.md)；验收边界见
+> [`evidence/2026-12-31-abi-v18-b1.md`](evidence/2026-12-31-abi-v18-b1.md)。
+
 ## 现状与教训（v17）
 
-- `RmHostApi` 是函数指针表：`{uint32_t size, version; void *ctx; ...}`；当前 `RM_NATIVE_API_VERSION=17`、
-  `sizeof(RmHostApi)=992`；v13 为 944 B。
+- `RmHostApi` 是函数指针表：`{uint32_t size, version; void *ctx; ...}`；2026-12-31 起 `RM_NATIVE_API_VERSION=18`、
+  `sizeof(RmHostApi)=1016`；v17 固定视图 992 B（v18 前缀），v13 固定视图 944 B。v17 字段顺序/偏移/语义仍冻结。
 - v15/v16/v17 是**在表中间插入**字段（`hit_context`、`shared_*`×4、`guest_call_fp`），导致外部模组必须精确匹配
   `version`/`size` 并手工分段拷贝（Anime Toon 10.x 只接受 13 或 17，用 `sizeof rm`/`sizeof rm+6*ptr` 判断）。
   这种“中间插入”以后**禁止**再发生。
+- `rm_native_style_query_v1` 和 `rm_native_style_filter_v1` 使用 `RmNativeStyleQueryV1`、`RmNativeStyleFilterV1` 按名解析，保持 v17/v13 表不变。仅在清单声明 `motion_banks` 时读取 RMS1 的可选表尾，旧宿主拒绝该字段。见 [风格分发](RUNTIME-MODS-API.md#按猎人风格共享函数-hook)。
+- `rm_native_net_ldn_status_v1` 是独立可选导出（`runtime/mod_native_net.h`，28B `RmNetLdnStatusV1`，调用方填 `size`），只读本机 LDN 状态、无需 socket；不改变 `RmNativeNetLdnV1`（48B）/v17/v13 表；旧宿主缺少时 Lua `rm.net_ldn_status()` 返回 nil,err、WASM 需新导入、native 按名探测。见 API §M5-6 与本文「独立导出 `rm_native_net_ldn_status_v1`」。
+- `rm_native_town_query_v1` / `rm_native_town_request_v1` 是独立可选导出（`runtime/mod_native_content.h`，PR #79，版本 1），按名解析；旧宿主缺少时跳过自定义村庄查询/传送；不改变 v17/992B 表。见 API「离线自定义村庄」与本文相关节。
+- `rm_native_quest_party_v1` 是独立可选导出（`runtime/mod_quest_party.h`，100B `RmQuestPartyV1`，调用方填 `size`），按名解析，保持 v17/v13 表与 `RmNativeNetLdnV1`（48B）布局不变；旧宿主没有该导出时模组应跳过只读查询。见[查询当前联机任务的猎人](RUNTIME-MODS-API.md#查询当前联机任务的猎人)与本文「独立导出 `rm_native_quest_party_v1`」。
+- `rm_native_guest_call_raw_v1`（`runtime/mod_native_guest_raw.h`，输入 304B/输出 288B）与 `rm_native_call_frame_v1`（`runtime/mod_native_call.h`，72B）是独立可选导出，不改变 v17/992B 表；旧宿主缺少时回退 `guest_call`/`guest_call_fp`/`RmGuestCall` 或 `api->call_arg`/`call_result`/`rm_native_call_f32/f64`。见本文对应章节与 [API M5-12](RUNTIME-MODS-API.md#guest-call-raw)。
 - `rm_native_register_style_module_v1` 是独立可选导出，不改变 v17/v13 表。用 `RmNativeRegisterStyleModuleV1` 按名解析，不存在时明确提示升级，不回退给普通 JSON 接口。见 [RMS1](RUNTIME-MODS-API.md#外部武器风格模块-rms1)。
 - `rm_native_register_content_v1` 是独立导出，不改 v17/v13 表。按 `RmNativeRegisterContentFn` 类型动态解析，传本次 `rmod_init` 的 api 和只读 JSON 字节（[API §5.3.8](RUNTIME-MODS-API.md)）；入队后 init 失败不再重试旧 ABI。旧名 `rm_native_forge_content_v1` 仅作兼容别名，同样使用 Relink 注册。
 - 已有防护：`tests/test_native_abi.c`（`make ci`）锁定 v17 size/6 个偏移；`tools/check_host_symbols.py` 锁定
@@ -19,32 +32,44 @@
 
 ## 规则（硬约束）
 
-1. **v17 布局冻结**：字段顺序、类型、偏移、语义不变；`size=992` 不变。`RmHostApi` 只能在其**末尾追加**字段，
-   且只在新版本号下追加；永远不在中间插入/删除/重排/改签名。
+1. **v17 布局冻结**：字段顺序、类型、偏移、语义不变；v17 视图 `size=992` 不变。`RmHostApi` 只能在其**末尾追加**字段，
+   且只在新版本号下追加；永远不在中间插入/删除/重排/改签名。v18 已追加 3 个指针（1016 B）；后续版本继续末尾追加。
 2. **新增优先走独立导出函数，而不是改表**：能通过 EXE 导出（`GetProcAddress`）提供的能力，就不进 `RmHostApi`。
    导出函数用带 `size/version` 的结构做参数/返回（如 `ldn_scan_snapshot`），可独立演进；`hle_lookup_impl`/
    `hle_register`、`rm_ui_bind`、`room_*` 等已有导出保持名字/语义不变。
-3. **必须进表的扩展：只追加，并升 `RM_NATIVE_API_VERSION`**（如 18）。新增字段放在 v17 全部字段之后；v17 前缀
-   就是完整的 v17 表。
+3. **必须进表的扩展：只追加，并升 `RM_NATIVE_API_VERSION`**。v18 为首个按此规则落地的版本：新增 3 个指针放在
+   v17 全部字段之后，v17 前缀就是完整的 v17 表；不预留 `reserved[N]`，可增长性靠结构内 `size/version` +
+   能力 ID 稳定不复用 + 末尾追加。下一次表内扩展升 19 并继续末尾追加。
 4. **版本协商**：宿主不再默认把最新表交给所有 mod。
    - mod 可声明支持的 ABI 范围：`mod.ini` 的 `native_abi_min = 17` / `native_abi_max = 18`（或导出
-     `rmod_abi_min`/`rmod_abi_max`；优先级：导出 > manifest > 缺省）。缺省时按 **v17**（当前公开稳定版）提供。
-   - 宿主按 `[min,max]` 选最高可用视图；声明 `native_abi_min=18` 的 mod 才拿 v18 表；旧 mod 继续拿 v17；
-     只接受 v13 的旧 mod 回退 v13 视图。**回退安全条件**：只有失败的 `rmod_init` 没留下任何宿主可见状态（hooks / events /
-     settings / panels / patches / insns / conflicts / guest_alloc 块）时才会重试旧视图；若已注册回调/分配状态后失败，
-     宿主直接报错并提示声明 ABI 范围，不再重试，避免重复注册。推荐显式声明范围（成功时一次选定，无需回退）。
-   - 宿主日志打印 `[rm] <id>: native ABI vN (size=...)`。
+     `rmod_abi_min`/`rmod_abi_max`；优先级：导出 > manifest > 缺省）。缺省时按 **v17**（公开稳定版）提供，
+     未声明模组候选固定 `{17,13}`，**永远不会**拿到 v18。
+   - 宿主按 `[min,max]` 选**最高共同版本**：声明 `17..18`/`13..18` 的 mod 选 v18；旧 mod 继续拿 v17；
+     只接受 v13 的旧 mod 回退 v13；声明 `18..18` 的 mod 在旧宿主上无交集，明确报错。宿主候选按 18 → 17 → 13 降序尝试。
+   - **回退安全条件**：只有失败的 `rmod_init` 没留下任何宿主可见状态（hooks / events / settings / panels / patches /
+     insns / conflicts / claims / instances / guest_alloc 块 / guest slots / stage hooks / 内容批次 / 控制器）时才重试旧视图
+     （未声明的 17→13）；v18→v17 同理。若已注册回调/分配状态后失败，宿主直接报错并提示声明 ABI 范围，不再重试，
+     避免重复注册/重复分配。错误含 `init failed after registering host state; not retrying older ABI`。
+   - 推荐显式声明范围（成功时一次选定，无需回退）；需要 v18 能力的模组显式声明 `native_abi_min = 18` 或含 18 的范围。
+   - 无交集错误动态列出宿主候选：`no compatible native ABI: mod needs v19..v19, host supports v13, v17 and v18`
+     （旧宿主对应 `v13 and v17`）；`v13/v17/v18` 不是硬编码旧串。
+   - 宿主日志打印 `[rm] <id>: native ABI vN (size=...)`（如 `v18 (size=1016 declared)`、`v17 (size=992)`、`v13 (size=944)`）。
 5. **兼容视图（宿主持有）**：
-   - `v17 view`：v18 追加后的前 992 B 前缀（`version=17, size=992`）；之后每升一版，旧版本视图即对应前缀。
-   - `v13 view`：显式结构/字段映射（去掉 v15–v17 的 6 个指针），保持 944 B；现有兼容逻辑见 Anime Toon
-     `runtime.inc` 的 `bind_api()`，宿主侧做成同一套并加测试。
-   - 新视图生成后必须过 `tests/test_native_abi.c` 扩展断言与 compat 测试。
+   - `v17 view`：**固定 992 B**（`version=17, size=992`）= v18 追加后的前 992 B 前缀；用显式长度拷贝构造，
+     **不再用 `sizeof *api`**（`RM_NATIVE_ABI_V17_SIZE=992`）。之后每升一版，旧版本视图即对应固定前缀。
+   - `v13 view`：显式结构/字段映射（去掉 v15–v17 的 6 个指针），固定 944 B（`RM_NATIVE_ABI_V13_SIZE=944`）；
+     现有兼容逻辑见 Anime Toon `runtime.inc` 的 `bind_api()`，宿主侧做成同一套并加测试。
+   - `v18 view`：完整 1016 B（`version=18, size=1016`），仅声明范围含 18 的模组获得。
+   - 新视图生成后必须过 `tests/test_native_abi.c` 扩展断言与 compat 测试；`_Static_assert` 锁定 `sizeof(RmHostApi)==1016`、
+     v17 前缀偏移（`call_next@176`/`data_delete@600`/`guest_scan@912`）与 v18 追加偏移（992/1000/1008）。
 6. **字段可用性宏**（给 mod 作者）：
    ```c
    #define RM_HOST_HAS_FIELD(api, field) \
        ((api)->version >= 17 && (api)->size >= offsetof(RmHostApi, field) + sizeof(((const RmHostApi *)0)->field))
    ```
    v13 并非 v17 的前缀，使用 v17 头文件时宏会拒绝 v13 视图。mod 先查 `version`/`size`/宏再调用；不要假设“当前最新”。
+   v18 追加字段（偏移 ≥992）在固定 992 B 的 v17 视图上会被 size 检查拒绝；v18-only 模组仍应声明 `native_abi_min = 18`
+   并显式检查 `api->version >= 18 && api->size >= 1016`（或直接使用 `capability_query` 查询能力）。
 7. **废弃策略**：字段/导出只增不删；标 `deprecated` 的至少保留两个 ABI 版本；确需移除时只在大版本并用新入口
    （如 `rmod_init_v2`/新导出），旧入口继续工作或返回明确错误。
 8. **回调结构**：`RmHookFn`/`RmEventFn`/`RmActionFn` 签名不变；需要传递新数据时通过 `RmCallHandle` 查询函数或
@@ -55,6 +80,198 @@
     查询走版本化快照（`ldn_scan_snapshot`，`version/entry_size/capacity`；旧 mod 在 `nfound>32` 回退原生列表已
     验证）；`S` 保持 432B 前缀（Ryu 扩展放追加区，已实现 64→128）；改布局前先跑
     `tools/check_host_symbols.py` 并通知作者。
+
+## V18 表（2026-12-31，B1.1；方案 B 第一步）
+
+> 决策/范围/验证矩阵与开放问题见 [`RUNTIME-MODS-ABI-V18-RFC.md`](RUNTIME-MODS-ABI-V18-RFC.md)；三端用法见
+> [API](RUNTIME-MODS-API.md)；测试/限制见 [`evidence/2026-12-31-abi-v18-b1.md`](evidence/2026-12-31-abi-v18-b1.md)。
+> 本节是 v18 表/能力/生命周期/环境/就绪的逐字段权威；后续 v18 追加或 v19 继续按本文规则末尾追加。
+> **v17 冻结不变**：v18 只是把 3 个指针追加在 992 B 之后；v17 视图固定 992 B、v13 固定 944 B，旧模组零重编。
+
+### 版本、大小与视图
+
+| 项 | 值 | 说明 |
+| --- | --- | --- |
+| `RM_NATIVE_API_VERSION` / `RM_NATIVE_ABI_MAX` | `18` | B1.1 宿主最新表版本 |
+| `RM_NATIVE_ABI_MIN` | `13` | 仍支持的最旧视图 |
+| `RM_NATIVE_ABI_V13_SIZE` / `RM_NATIVE_ABI_V17_SIZE` | `944` / `992` | 固定旧视图长度；**不要**用 `sizeof *api` |
+| `sizeof(RmHostApi)` | `1016` | `_Static_assert` 锁定；v18 完整表 |
+| `capability_query` 偏移 | `992` | v18 追加第 1 指针 |
+| `lifecycle_register` 偏移 | `1000` | v18 追加第 2 指针 |
+| `environment_get` 偏移 | `1008` | v18 追加第 3 指针 |
+
+- 追加区**不预留 `reserved[N]`**；可增长性 = 结构自带 `size/version` + 能力 ID 稳定不复用 + 末尾追加。
+- `v17 view` = v18 前 992 B（`build_api_v17` 拷贝 992 B 并写 `size=992, version=17`）；`v13 view` = 按字段分段复制
+  （去掉 v15–v17 的 6 个指针）并写 `size=944, version=13`；`v18 view` = 完整 1016 B（`version=18, size=1016`）。
+- **旧视图缓冲只有 992/944 B**：用**新头文件**编译但只声明接受 v17/v13 的模组，不要 `RmHostApi copy = *api;`（会按 1016 B
+  读越过旧视图）或访问 v18 追加字段；按字段访问/检查 `api->size`，需整表拷贝或 v18 字段时声明含 18 的范围。旧二进制按
+  旧头编译无此问题（新头保持 v17 前缀偏移不变，但 `sizeof(RmHostApi)` 已变 1016）。
+- 未声明 `native_abi_min/max`（且无导出）的模组候选固定 `{17,13}`，永远看不到 v18。协商矩阵与失败用例见下。
+
+### `RmCapabilityQueryV1`（24 B）与能力 ID
+
+```c
+typedef struct RmCapabilityQueryV1 {
+    uint32_t size;                // in: 24
+    uint32_t version;             // in: RM_NATIVE_CAPABILITY_V1 == 1
+    uint32_t capability_id;       // in: RM_CAP_*
+    uint32_t supported;           // out: 1 可用 / 0 未知或不可用
+    uint32_t capability_version;  // out: 从 1 起；不支持时 0
+    uint32_t flags;               // in: 0；out: bit0 = RM_CAP_FLAG_EXPERIMENTAL
+} RmCapabilityQueryV1;
+```
+
+- 表项 `int (*capability_query)(const RmHostApi*, RmCapabilityQueryV1*)`；返回 **0=已应答**（含 `supported=0`），
+  **-1=参数非法**（`api` 不属于当前执行模组/空、`query` 空、`size<24`、`version!=1`、入参 `flags!=0`），错误写入
+  `last_error`（如 `capability_query: invalid query (size=..., version=..., flags=...)`）。
+- 能力 ID：`runtime/mod_capabilities.h`（Native/Lua/WASM 共用）；高 16 位子系统 | 低 16 位特性；`0` 非法；稳定不复用。
+
+| ID | 宏 | v18 宿主返回 | 含义 |
+| --- | --- | --- | --- |
+| `0x0001` | `RM_CAP_LIFECYCLE_V1` | `1 / 1 / 0` | 生命周期回调 + 阶段/就绪查询 |
+| `0x0002` | `RM_CAP_ENVIRONMENT_V1` | `1 / 1 / 0` | 环境查询（当前 client；server/headless 留给 U30） |
+| `0x0003` | `RM_CAP_CONTENT32_V1` | `0 / 0 / 0` | U28b 占位（>0xffff 内容 ID；未实现） |
+| `0x0004` | `RM_CAP_ICON16_V1` | `0 / 0 / 0` | U29 占位（u16 图标槽/WPN9 v2；未实现） |
+| `0x0005` | `RM_CAP_RENDER_EFFECTS_V1` | 动态：宿主导出 `rm_native_effects_v1` 时 `1 / 1 / 0x1`（experimental）；否则 `0 / 0 / 0` | 区分普通版与启用 Effekseer 的 build；**不表示资源库此刻可用** |
+| `0x0006` | `RM_CAP_CONTENT32_CATALOG_V1` | `1 / 1 / 0`（U28a 起宣告） | U28a：8 个 catalog-only kind（item/equipment/trait/monster/quest/map/recipe/custom）的 host 侧 u32 内容 ID；guest 绑定类仍 u16/u8 并拒绝 >0xffff；与 `0x0003 content32`（U28b 格式 v2，0/0）区分；详见 [U28a 证据](evidence/2026-12-31-u28a-content32.md) |
+| 其它/未知/0 | — | `0 / 0 / 0`（返回 0 已应答） | 未知能力按不可用处理；不报错、不拒绝宿主 |
+
+- 能力回答“接口是否存在/版本/是否实验性”，不回答“资源/子系统此刻是否可用”（资源状态由就绪查询/子系统报告；
+  否则切区/重载会误判永久不支持，CDD 场景）。既有 v17 独立导出继续按名解析，不搬进主表。
+- 三端：native `api->capability_query`（`RmCapabilityQueryV1`）；Lua `rm.capability(id)` → version int（0=不支持/非法）、
+  `rm.capability_flags(id)` → flags int（0/bit0）；WASM `rm_capability_version(id) -> i32`、
+  `rm_capability_flags(id) -> i32`（未知/非法返回 0，不抛错）。不引入字符串能力名；能力 ID 直接写数值（`0x0001` 等）。
+
+### `RmLifecycleOpsV1`（32 B）与阶段
+
+```c
+enum { RM_STAGE_PRE_REGISTER, RM_STAGE_REGISTER, RM_STAGE_SETUP, RM_STAGE_READY, RM_STAGE_SHUTDOWN }; // 0..4
+typedef void (*RmLifecycleFn)(const RmHostApi *api, void *user, int stage);
+typedef struct RmLifecycleOpsV1 {   // 32 B
+    uint32_t size, version;         // in: 32, RM_NATIVE_LIFECYCLE_V1 == 1
+    uint32_t stage;                 // in: SETUP(2) | READY(3) | SHUTDOWN(4)
+    uint32_t flags;                 // in: 0（保留）
+    RmLifecycleFn fn;               // in
+    void *user;                     // in
+} RmLifecycleOpsV1;
+```
+
+- 表项 `int (*lifecycle_register)(const RmHostApi*, const RmLifecycleOpsV1*)`；**只在 `rmod_init` 期间**为当前初始化的
+  native 模组注册（其它时机 `-1`，`lifecycle_register: only the initializing mod may register (during rmod_init)`）。
+  每次调用一个回调；每模组最多 **16** 个活动 hooks（`lifecycle register: too many stage hooks for this mod (max 16)`），
+  全局最多 **256** 个（`lifecycle register: too many stage hooks (max 256)`）。
+- 参数非法（`ops` 空、`size<32`、`version!=1`、`flags!=0`、`fn` 空、stage 非 SETUP/READY/SHUTDOWN）→ `-1`：
+  `lifecycle_register: invalid ops (need size=32 version=1 flags=0, stage=setup|ready|shutdown, fn)`。
+  `PRE_REGISTER`/`REGISTER` 可查询但不可注册回调；v1 不提供显式 remove。
+- 触发：进入某阶段（仅阶段变化时）按注册顺序调用该阶段 hooks，每个只触发一次；`SHUTDOWN` 在关闭前触发，随后清理。
+  `SETUP` 在全部启用模组实例化/批次入队后触发；无待处理内容批次则立即进入 `READY`，否则在内容 drain 结束后进入；
+  阶段变化写 `[rm] lifecycle stage: <name>`。失败/回滚模组的未触发 hooks 由 owner 自动移除（不调用）；shutdown 开头
+  `set_stage(SHUTDOWN)` 触发已注册 hooks 后 `stage_hooks_clear_all`，清理结束时重置 `PRE_REGISTER`。
+- 三端：native `lifecycle_register`；Lua `rm.on_stage("setup"|"ready"|"shutdown", fn)`（回调 `fn(stage)`，`stage` 为阶段名字符串，可忽略；仅 mod 初始化/加载
+  期间可注册；回调错误由宿主 pcall 捕获并记 `[rm:<id>] stage hook '<stage>' error: ...`；错误返回 `nil, err`，文本见
+  API）/ `rm.stage_hook_remove(handle)`（成功 true；未知/已触发/非法 false）；WASM B1 只有查询导入（`rm_stage` 等），
+  不提供注册。
+
+### `RmEnvironmentV1`（16 B）
+
+```c
+#define RM_ENV_CLIENT 1u
+#define RM_ENV_SERVER 2u   // 预留（U30）
+typedef struct RmEnvironmentV1 {
+    uint32_t size, version;  // in: 16, RM_NATIVE_ENVIRONMENT_V1 == 1
+    uint32_t mode;           // out: RM_ENV_CLIENT
+    uint32_t flags;          // out: 预留 0
+} RmEnvironmentV1;
+```
+
+- `int (*environment_get)(const RmHostApi*, RmEnvironmentV1*)`：成功 0；`api` 不属于当前模组 / `out` 空 / `size<16` /
+  `version!=1` → `-1`（`environment_get: invalid out (need size=16 version=1)`），不写 `out`。B1 只报
+  `mode=RM_ENV_CLIENT(1), flags=0`；`environment=1/1` 只表示查询接口就绪，不宣称 server/headless 已实现。
+
+### 就绪/状态：独立导出 `rm_mod_ready_v1` / `rm_mod_state_v1`
+
+不占 `RmHostApi` 第 4 个指针；旧宿主缺导出时按名解析跳过（Lua `rm.mod_ready`/`rm.mod_state`、WASM 新导入）。
+
+```c
+RM_NATIVE_EXPORT int rm_mod_ready_v1(const RmHostApi *api, const char *id);                    // 1/0
+RM_NATIVE_EXPORT int rm_mod_state_v1(const RmHostApi *api, const char *id, RmModStateV1 *out); // 0/-1
+enum { RM_MOD_STATE_ABSENT=0, REGISTERING=1, SETUP=2, READY=3, FAILED=4, DISABLED=5 };
+typedef struct RmModStateV1 {  // 144 B
+    uint32_t size, version;    // in: 144, RM_MOD_STATE_V1 == 1
+    uint32_t state, stage;     // out: RM_MOD_STATE_* / 全局 RM_STAGE_*
+    char reason[128];          // out: 失败/拒绝原因；UTF-8 NUL 结尾；≤127B（按 UTF-8 边界截断）
+} RmModStateV1;
+```
+
+- `rm_mod_ready_v1(api,id)`：`api` 仅上下文（实现忽略）；`id` 空/未知 → 0。仅当 `active && !failed && !rollback_done &&
+  stage==READY && style_hooks_ready && (!controller.version || controller_ready)` 返回 1；`SETUP`/内容批次 pending/
+  控制器未就绪/失败/回滚均 0。内容批次被拒/适配器不可用 → `FAILED` 且 0。`style_hooks_ready` 在
+  `activate_content_callbacks` 中置位：无批次的模组在初始化末尾调用；有批次的模组在 `content_drain` 中**全部批次成功**
+  后调用（同时置 `monster_ready`、有 controller 时置 `controller_ready`）；pending 时不置位。
+- `rm_mod_state_v1`：`id` 空、`out` 空、`out->size<144`、`out->version!=1` → `-1`（不写 `out`）；否则 0 并写入：
+  在加载列表：failed/rollback_done 或内容批次 rejected/unavailable → FAILED；ready 条件成立 → READY；
+  stage==REGISTER 或 !active → REGISTERING；否则 SETUP。不在列表但已知：failed/内容批次失败 → FAILED；未启用 →
+  DISABLED；REGISTER 阶段 → REGISTERING；否则 SETUP。否则 ABSENT（未知但格式合法的 id → ABSENT、stage=当前、reason
+  空、返回 0）。`stage`=当前全局阶段；`reason` 仅 FAILED 时填（已有 `diagnostic` 优先，否则以 `<id>:` 开头的最近
+  初始化错误；无则空）。
+- `rm_mod_ready_v1` 忽略 `api`；`rm_mod_state_v1` 同样不校验 `api` 归属（读取全局模组表）。`RmModStateV1` 的
+  `size/version` 由调用方填；输出不支持部分写（失败不改 `out`）。
+- Lua：`rm.mod_ready(id)`→bool；`rm.mod_state(id)`→`"absent"|"registering"|"setup"|"ready"|"failed"|"disabled"`；
+  `rm.stage()`→`"pre_register"|"register"|"setup"|"ready"|"shutdown"`。WASM：`rm_mod_ready(ptr,len)`、
+  `rm_mod_state(ptr,len)`、`rm_stage()` 等只读导入（未知/非法返回 0；不返回 reason）。新增的两个独立导出
+  `rm_mod_ready_v1`/`rm_mod_state_v1` 使宿主可选导出清单 67 → **69**（`tools/check_host_symbols.py`）。
+
+### Manifest 能力协商（`[mod]`）
+
+`requires_capabilities = 0x0001, 0x0005@1`、`optional_capabilities = 0x0005`：逗号/空格/制表符分隔；`ID` 或
+`ID@MIN_VERSION`（ID 可十六进制/十进制，1..0xffffffff，C 侧 `strtoul(base 0)` 故前导 `0` 按八进制；`@N` 十进制
+1..0xffffffff，缺省 1）；每列表最多 **16** 项；同列表重复/空/超长/格式错 → 清单解析失败。同 ID 同时在 required 与
+optional 时运行时允许（按 required 判定），`rmod_check` 仅 warning。满足 = `supported==1 && capability_version >= min_version`。
+**缺必需能力**：实例化前失败，错误 `missing required capabilities: 0x0001, 0x0005@1`（按声明顺序列缺项），不运行
+`rmod_init`/Lua/WASM 初始化。**可选缺失**：记日志 `[rm] <id>: optional capabilities unavailable: <tokens>`，允许加载并
+降级。旧模组/旧宿主忽略未知键；需硬依赖 v18 能力的模组仍应声明 `native_abi_min = 18`（旧宿主不识别能力键，会按
+旧协商加载）。
+`rmod_check.py`：结构性问题（空/非法 token/非法版本/重复/超 16）报 **error**；未知能力 ID、保留/预留占位
+`0x0003`/`0x0004`、`@min_version` 高于本宿主能力版本、同 ID 同现 required/optional 报 **warning only**
+（不报 error）；warning 文本如 `needs reserved capability 0x0003 (content32) @1, this host provides v0 (...)` 或
+`needs capability 0x0006 (content32.catalog) @2, this host provides v1 (...)`（`0x0006` 自 U28a 起为 v1，`@1`/无版本不告警）。
+
+### 协商矩阵与失败用例
+
+声明优先级：导出 `rmod_abi_min/max` > manifest `native_abi_min/max` > 缺省；候选按 18 → 17 → 13 与 `[min,max]` 求交；
+未声明固定 `17 → 13`（永不含 18）。
+
+| 声明（导出 / manifest） | 结果 | 失败/说明 |
+| --- | --- | --- |
+| 未声明 / 未声明 | `17`；仅干净失败时回退 `13` | 已注册状态后失败不重试，报 `... not retrying older ABI` |
+| 未声明 / `13..13` | `13` | `v13 (size=944 declared)` |
+| 未声明 / `17..17` | `17` | `v17 (size=992 declared)` |
+| 未声明 / `17..18`、`13..18`、`18..18` | `18`（`13..18` 在只认 17 的旧夹具干净失败时可降到 17） | 先试最高共同版本；二进制干净拒绝可继续下降，已注册状态后失败不降 |
+| 导出 `18..18` / manifest `17..17` | `18` | **导出优先**（mode 218） |
+| 导出 `17..18` / manifest `17..17` | `18` | 导出优先（mode 318） |
+| 导出 `17..18` / 未声明 | `18` | 导出范围生效；干净失败才可试 17 |
+| 导出 `13..17` / 未声明 | `17` | 最高共同版本 |
+| 导出 `19..19` / 未声明 | 无交集失败 | `no compatible native ABI: mod needs v19..v19, host supports v13, v17 and v18`（mode 119 断言含 v13/v17/v18） |
+| 导出 `17..18` / 未声明，v18 先注册状态后失败 | 不回退 | `init failed after registering host state; not retrying older ABI (...): <原因>`（mode 418） |
+| 未声明 / 未声明，v17 先注册 event 后失败 | 不回退 v13 | 既有 mode 113 语义保留（state 统计含 stage hooks；B1.1 另查内容批次/控制器） |
+| 未声明 / 未声明，v17 干净失败且只接受 v13 的旧 mod | 回退 `13` 成功 | 既有 mode 13/113 兼容路径 |
+| `min > max` | 失败 | `bad native ABI range vX..vY` |
+| manifest 能力列非法 | 加载前失败 | 见上节错误文本；缺必需能力 `missing required capabilities: ...` |
+| `capability_query` 非法参数 | `-1` | `size<24`/`version!=1`/入参 `flags!=0`/空/非本模组 api |
+| `lifecycle_register` 非法参数/时机 | `-1` | 仅 init 中；stage/flags/size/version/fn 校验；每模组 16/全局 256 |
+| `environment_get` 非法参数 | `-1` | `out` 空/size<16/version!=1/非本模组 api |
+| `rm_mod_state_v1` 非法参数 | `-1` | id 空/out 空/size<144/version!=1；失败不改 out |
+
+### 回滚/特效 owner 与 B1.1 边界
+
+- 失败初始化按 owner 撤回：hooks/insns/events/settings/panels/patches/claims/instances/guest blocks/guest slots/
+  内容批次/控制器/**stage hooks**；`native_registration_count()` 已计入 stage hooks、内容批次与控制器；存在残留 →
+  禁止换 ABI 重试。
+- **特效 owner**（CDD 的 Effekseer 场景）：`rm_native_effects_v1` 的 owner 计数与“A 取得 owner 后失败 → 单独撤回、
+  B 不受影响、最后客户端退出后资源库排空、未回滚不换 ABI”自动化/Windows 实机是 **B1.1 follow-up**（Linux 默认构建
+  不编译 effects；需要 `EFFEKSEER=1` 的 Windows 验证）。B1 不宣称覆盖，验证矩阵与证据中列为待办。
+- 已落地/验证范围：Linux 无头 ABI/协商/能力/生命周期/就绪/manifest/回滚测试与 `make ci`；**未在真实游戏、Windows、
+  Android 实机运行**。具体命令/结果/未验证项见证据与 STATUS。
 
 ## 对「凌光盾斧」迁移所需 4 项能力的落点建议
 
@@ -117,7 +334,8 @@ int rm_native_call_f64_set(const RmHostApi *, RmCallHandle *, const RmF64 *);
   - ABI 声明来源：导出 `uint32_t rmod_abi_min(void)`/`rmod_abi_max(void)`（优先）或 `mod.ini` 的 `native_abi_min/max`；
     两者都没有 = 未声明 → 依次尝试 **v17 → v13**；只有失败的 v17 尝试没有新增宿主状态时才回退 v13（否则报
     `init failed after registering host state; not retrying older ABI`，防重复注册/重复 guest_alloc；日志记录实际视图）；
-  - 声明范围与宿主无交集（如只支持 v18）→ 明确报错 `no compatible native ABI: mod needs v18..v18, host supports v13 and v17`；
+  - 声明范围与宿主无交集（如只支持 v18）→ 明确报错 `no compatible native ABI: mod needs v18..v18, host supports v13 and v17`
+    （**历史文本**；v18 落地后动态列出 `v13, v17 and v18`，见上文「V18 表」）；
   - 日志：`[rm] <id>: native ABI v17 (size=992)` / `(size=944 declared)`；`close_native` 释放所选视图。
 - 实机验证（run78/79，Linux 原生 `.so` 夹具 `tests/native_abi_mod.c`）：
   - 声明 13..13（导出 / manifest 各一）→ `native ABI v13 (size=944 declared)`，加载成功；
@@ -125,8 +343,9 @@ int rm_native_call_f64_set(const RmHostApi *, RmCallHandle *, const RmF64 *);
   - 未声明但只接受 v13 的旧式 mod → 先试 v17 失败，回退 `v13 (size=944)` 加载成功；
   - 只支持 v18 → 拒绝并给明确错误；`Runtime Mods: 5 loaded, 1 failed`。
   - `make ci`（native-abi 守卫、749 checks 双后端）与 valgrind（669/0）通过。
-- 说明：v18 表尚未存在；本次先把「旧视图 + 声明/协商/回退 + 错误」基础设施落地，后续贡献者 PR 可按上文规则
-  **末尾追加 v18 字段**（v17 视图即前 992B 前缀），无需再改旧视图；`tests/test_native_abi.c` 需同步补充 v18 偏移断言。
+- 说明（历史）：2026-12-24 时 v18 表尚未存在，本次先把「旧视图 + 声明/协商/回退 + 错误」基础设施落地。**2026-12-31
+  更新**：v18 表已按上文「V18 表」节定义并落地 B1.1（1016 B、v17 固定 992 B、v13 944 B），`tests/test_native_abi.c`
+  已补充 v18 偏移/大小断言；后续贡献者继续按规则末尾追加。
 
 ## 独立导出 rm_native_guest_call_ex v1
 
@@ -168,7 +387,10 @@ An unset original, invalid return mode or expired slot yields zero.
 Quiesce guest callers before unloading. Slots are detached on failed init and
 shutdown and not reused (4096 per process). No v17 layout change.
 
-## 立即可用（不改 v17 的过渡做法）
+## 立即可用（不改 v17 的过渡做法；历史）
+
+> 本节写于 v18 表落地前；**v18 已于 2026-12-31 落地 B1.1**（见「V18 表」），但下面这些能力仍保持独立导出的可选形态，
+> 不搬进主表。
 
 在 v18 基础设施落地前，本次 4 项能力也可先做 **纯导出 + 版本化结构**（不动 `RmHostApi`）：
 `rm_native_call_origin`、`rm_native_call_f32_get/set`、`rm_native_guest_call_ex` 等由 EXE 导出，mod 用
@@ -616,5 +838,77 @@ PR #22（Daozaa；维护者本地合并并重跑 Linux 测试/valgrind）新增�
 ## 可选导出 `rm_native_monster_pose_v1` / Optional monster pose query
 
 - `int rm_native_monster_pose_v1(const RmHostApi *api, const RmMonsterViewV2 *view, RmMonsterPoseV1 *out)`
-- 当前 **56** 项独立导出（run205 清理后 55 + 本导出 1）。v17 宿主表仍为 992 B。新快照 3152 B，调用方填写 `size = sizeof *out`、`version = 1`。仅限声明了非空 `pose_joints` 的当前实例回调。见[关节变换与相机](RUNTIME-MODS-MONSTERS.md#关节变换与相机)。
+- 当时 **56** 项独立导出（run205 清理后 55 + 本导出 1；其后 PR #75/#76/#77 增至 **63** 项）。v17 宿主表仍为 992 B。新快照 3152 B，调用方填写 `size = sizeof *out`、`version = 1`。仅限声明了非空 `pose_joints` 的当前实例回调。见[关节变换与相机](RUNTIME-MODS-MONSTERS.md#关节变换与相机)。
 - The v17 host table, public controller view and command layouts are unchanged. The internal GU packet appends 3152 bytes at offset 6076 only when pose sampling is enabled. Earlier 4648, 6004 and 6076 byte action packets remain accepted. A zero-sized combat record in the 9228 byte packet means combat reporting is disabled.
+
+## 离线村庄 / Offline towns (V1)
+
+- 从 [mod_native_content.h](../runtime/mod_native_content.h) 获取函数类型。按名解析可选独立导出 `rm_native_town_query_v1` 和 `rm_native_town_request_v1`。旧宿主缺少接口时跳过对应功能。保留 `RmHostApi` v17（992 字节）及 v13 布局。
+- `RmTownV1` 共 200 字节。前 24 字节为六个 `uint32_t`，依次为 `size, version, slot, retail, area, generation`。偏移 24 和 120 分别为以 NUL 结尾的 UTF-8 `key[96]` 和 `name[80]`。调用方填写 `size`，宿主仅在成功时写入 V1 数据。
+- 在 GU 游戏线程查询或排队。0 表示查询成功或已排队，-1 表示无效、忙碌或不可用。槽号仅限当前运行，持久身份使用 `mod_id/key`。使用方法见[离线村庄示例](../sdk/runtime-mod/examples/town/README.md)。
+- Resolve both optional exports by name. Initialize the 200-byte reply's size before querying. The game thread returns 0 for a valid reply or queued move and -1 on failure. Check the current location after a move. Only the qualified key is stable across launches. No changes to the host API table.
+
+## 独立导出 `rm_native_quest_party_v1`（只读联机任务队员快照，PR #76，版本 1）
+
+- 形态：`RM_NATIVE_EXPORT int rm_native_quest_party_v1(const struct RmHostApi *api, RmQuestPartyV1 *out);`
+  （声明与名称宏 `RM_NATIVE_QUEST_PARTY_V1_NAME` 在 `runtime/mod_native_net.h`，共享结构在 `runtime/mod_quest_party.h`）。
+  独立可选导出，按名 `GetProcAddress`/`dlsym` 解析；不存在时模组应跳过只读查询（旧宿主可省略）。不改 `RmHostApi` v17（992B）/v13 或 `RmNativeNetLdnV1`（48B）布局；宿主内部 `RmNetLdnOps` 只增加 `actor_pending` 回调（`runtime/net/ldn_mod.h`，非 mod ABI）。合并 #76/#77 后宿主导出检查为 **63** 项（60 + 本导出 + #77 的 `rm_native_style_query_v1`/`rm_native_style_filter_v1`）；叠加 raw 全帧/hook 帧导出后为 **65** 项（+`rm_native_guest_call_raw_v1`、`rm_native_call_frame_v1`）。
+- 调用：仅游戏线程回调（`rmod_init` 等非游戏线程返回 -1）；先置 `out->size = sizeof(RmQuestPartyV1)`。只读观察，不创建 socket、不发包、不改角色/任务/伤害、不注册 hook 或事件，也不需要网络端口；无需等待任务计时器校正空闲。返回 **0** 才可使用结果（已写入 `*out`）；返回 **1** 表示当前没有稳定联机任务（离线、非任务、换区/加载中、途中加入未就绪，或读取中连接/身份/成员发生变化）；返回 **-1** 表示参数或调用上下文错误（`out` 为空、`out->size` 不等于 `sizeof(RmQuestPartyV1)`、非游戏线程、重复成员/无效角色/读到一半换人等）。**失败不修改 `out`**；断线、任务结束与成员变化时应丢弃旧结果并在下一次回调重新查询。
+- 结构（全为 `uint32_t`，由 `tests/test_native_abi.c` 锁定大小/偏移）：
+
+  | 结构 | 大小 | 字段（偏移） |
+  | --- | ---: | --- |
+  | `RmQuestPartyV1` | 100B | `size`(0)、`quest_id`(4)、`local_seat`(8)、`connected_mask`(12)、`ready_mask`(16)、`members[4]`(20) |
+  | `RmQuestMemberV1` | 20B | `member_id`(0)、`actor`(4)、`weapon`(8)、`area`(12)、`alive`(16) |
+
+  - `quest_id`：任务编号，可重复，不能单独标识某次出发。`local_seat`：0..3，与房主、存档位置、虚拟地址无对应关系。
+  - `connected_mask` 位 i：GU 已登记网络成员；`ready_mask` 位 i：该席位角色字段可读取（含本机）。途中加入/加载中可只有连接位——仍保留 `member_id`，`actor`/`weapon`/`area`/`alive` 为 0，模组不应把半构造角色当作可用。
+  - `members[i].member_id`：本次连接的 GU 成员键，只用于与本地队伍记录交叉核对，**不能用来认证发包者**。
+  - `members[i].actor`：本次回调内有效的 32 位客体地址，勿缓存/跨回调复用/发往网络。`weapon` 是 GU 武器类别（非装备 ID）；`area` 是角色所在区；`alive` 为 HP>0（与 `ready` 独立；Lua 为布尔）。无连接席位全零。
+  - 需要同区显示的模组还须自行比较自己与他人的 `area`，并处理死亡、中断与消息过期。
+- 行为：基于 GU 1.4.0 布局（与其它 GU adapter 相同，非该版本不保证）；查询前核对 LDN/任务会话、三处本机席位来源（`hle/quest_party_identity.h`）与活跃会话检查（`hle/quest_live_join.h`），途中加入未就绪的席位由 `actor_pending` 门控；返回前再次核对根指针、成员身份、连接状态与角色装备/存活字段，任何变化都返回 1 且不写输出。不占用网络端口、不发包、不修改角色或伤害逻辑；消息格式由各模组自行管理。
+- 三端入口：Lua `rm.quest_party()`（返回表或 `nil`；上下文错误 `nil, err`；`members` 为 1..4 的 Lua 表，`alive` 为布尔）；WASM `rm_quest_party_v1(&p)`（`rmod_wasm.h` + `runtime/mod_quest_party.h`，4 字节对齐可写缓冲区；使用新导入的模块需要新版宿主）；Native 本导出。旧宿主探测：Lua `if rm.quest_party then`；WASM 需新导入（旧宿主拒绝加载该模块）；Native 按名解析、缺失时跳过。
+- 验证：`tests/test_native_abi.c` 锁定 100B/20B 与上述偏移；`tests/test_runtime_mod.c` 的 `test_quest_party` 覆盖四席、未就绪、重复成员、断线、读到一半换人、非法缓冲区与 Lua 路径；`tests/native_p4_mod.c`/`tests/wasm_p4_mod.c` 覆盖三端调用与失败不改输出；`tests/test_rmod_check.py::test_quest_party_api` 与 `rmod_check` 的 `KNOWN_API` 收录 `quest_party`；`tools/check_host_symbols.py` 收录 `rm_native_quest_party_v1`（合并 #76/#77 后共 **63** 项；叠加 guest-call-raw 层后 65 项）。Linux 维护者合并后验证：`make ci` rc0（`test-runtime-mod` LuaJIT/Lua54 各 **2467 checks / 0 failures**；`test-native-abi` OK）、`make test-gu-content` rc0。作者 Windows x64 记录：`test-runtime-mod` 2,450 checks（Lua 5.4 + WASM；关闭 WASM 2,036）、宿主导出 61/61（#76 单支，含 #77 前）、COFF 23/23；两个隔离 Windows 客户端双人任务 124 次身份/成员对照、修正后 139 次核对与另一组 529 次一致；四席只做模拟测试。**未验证**：异机公网、真实 3–4 人、途中加入实机、移动端；本次合并后在 Linux 上亦未重跑 Windows/真机/联机。
+- `rm_native_quest_party_v1(api, out)` is an optional independent export (`runtime/mod_native_net.h`, structs in `runtime/mod_quest_party.h`): 0 = snapshot written to a 100-byte `RmQuestPartyV1`; 1 = no stable online quest; -1 = bad argument/context. `out` is untouched on failure. Game-thread only; read-only (no socket, packet, hook or game-state change); requires GU 1.4.0 layout. v17/992 B and `RmNativeNetLdnV1`/48 B layouts are unchanged, old hosts skip the export, and the host export check is **63** after #76/#77 (65 with the raw guest-call/hook-frame exports below).
+
+## 独立导出 `rm_native_guest_call_raw_v1`（raw 全帧调用，版本 1）
+
+- 形态：`RM_NATIVE_EXPORT int rm_native_guest_call_raw_v1(const RmHostApi *api, const RmGuestCallRawV1 *in, RmGuestResultRawV1 *out);`
+  （`runtime/mod_native_guest_raw.h`；被 `runtime/mod_native.h` 自动包含；按名解析类型 `RmGuestCallRawFnV1`，名称宏 `RM_NATIVE_GUEST_RAW_V1_NAME`）。
+  可选独立导出，不进 `RmHostApi` v17；`tools/check_host_symbols.py` 60→63（#75/#76/#77）→**65**（本导出 + `rm_native_call_frame_v1`）→**67**（PR #79 增 `rm_native_town_query_v1`/`rm_native_town_request_v1`，当前总计 67）。
+- 结构（64 位宿主；`tests/test_native_abi.c` 锁定）：
+  - `RmGuestCallRawV1` 304B：`size`(0)、`version`(4)、`flags`(8)、`addr`(12)、`r[4]`(16)、`stack_words`(32)、`reserved`(36)、`stack`(40, 宿主指针)、`v[64]`(48, 256B)。
+  - `RmGuestResultRawV1` 288B：`size`(0)、`version`(4)、`r[4]`(8)、`r12`(24)、`fpscr`(28)、`v[64]`(32, 256B)。
+  - 常量：`RM_GUEST_RAW_VERSION=1`、`RM_GUEST_RAW_ORIGINAL=1`（flags bit0）、`RM_GUEST_RAW_MAX_STACK_WORDS=1048576`、`RM_GUEST_RAW_STACK_INLINE_WORDS=4096`、`RM_GUEST_RAW_STACK_HEADROOM=0x8000`、`RM_GUEST_RAW_VFP_WORDS=64`。
+- 语义：调用任意 recompiled 函数入口，入参 = r0-r3 + 任意栈词（SP+0..）+ 完整 256B VFP/SIMD 文件（s0-s63 / d0-d31 / q0-q15；原始 32 位小端词）；返回 r0-r3、r12、fpscr 与完整 VFP/SIMD 输出。没有参数个数/类型/返回类型上限：64 位整数对、同构浮点聚合、向量、guest 内存结构体（含 r0 隐藏 sret 指针）、栈参数与可变参数布局都由调用方排布 r/stack/v 表达；guest 指针仍是 32 位 guest 地址。
+- `flags & RM_GUEST_RAW_ORIGINAL`：绕过该入口所有函数 hook（Runtime Mods BEFORE/AROUND/AFTER/REPLACE、Forge detour、端口 hook），直接执行 recompiled 原函数（`fnhook_call_original` 路径；与 `rm.call_point(...,{original=true})` 一致的原始/重放语义）。未置位则走正常入口 hook 链（RM 和 Forge/端口 hook 可观察/修改本次调用）。其它 flag 位及 `reserved` 必须为 0。
+- 栈：`stack_words` 0..1,048,576（4 MiB）。≤4096 词且当前 guest SP 周围 64 KiB 已映射时，使用当前 SP 下方 32 KiB 区域（新 SP 16 字节对齐，SP 上方容纳栈词、下方给被调函数 32 KiB headroom）；否则从 guest arena 分配 `32 KiB + stack_bytes` 临时块（SP 下方 32 KiB headroom），调用后释放；调用方栈词在调用后恢复。SP 始终 16 字节对齐；不设 ABI 参数个数上限，仅受 guest 内存/64 MiB 共享 HLE 堆约束，分配失败返回 -1（`last_error`）。
+- 寄存器/上下文：r4-r11、r12 从当前挂起 guest CPU 出发（AAPCS callee-saved；r12 为 scratch）；fpscr 输入为当前 CPU 值；输入 `v[64]` 整体替换 VFP/SIMD 文件；输出 `r12`/`fpscr`/`v[64]` 回报调用后的实际值。隐藏 sret 指针/结构体通过 r0 与 guest 内存由调用方自行准备。
+- 线程/校验：只能在游戏线程的 hook/事件/动作回调调用（`guest_current` 非空）；`addr` 必须是 recompiled 函数入口（`dispatch_lookup`）；`in/out` 非空、`in->size >= 304`、`in->version==1`、`out->size >= 288`、`out->version==1`、`in->reserved==0`、flags 仅 bit0、`stack_words` 不超界、非零栈词时 `stack != NULL`。任何错误返回 -1，原因写 `api->last_error`，`out` 不改、目标不执行。
+- 三端入口：Lua `rm.guest_call_raw(addr, frame[, opts])` / `rm.call_point_raw(name, frame[, opts])`（`frame={r={r0..r3}, stack={...}, v={64 raw words}, f={floats}, d={doubles}, original=bool}`，`f`/`d` 为可选便利字段并在 `v` 之后覆盖；结果 `{r={r0,r1,r2,r3}, r12, fpscr, v={64 raw words}}`；`call_point_raw` 默认 `original=true`，`guest_call_raw` 默认 `false`，`opts.original`/`frame.original` 可覆盖）；WASM `rm_guest_call_raw(addr,r,stack,stack_words,v,flags,out)` / `rm_call_point_raw(name,name_len,r,stack,stack_words,v,flags,out)`（WASM 内存指针全部校验，`out` 为 70 个 u32：r0-r3、r12、fpscr、v0-v63；`flags` 显式，重放传 1）；本导出。
+- 验证（Linux 无头，`make ci` rc0）：`tests/test_native_abi.c` 锁定 304/288B 与字段偏移；`tests/test_runtime_mod.c::test_guest_call_raw` 直调 12 词栈（r0-r3/64 位对/guest 结构体/VFP 混合/多返回/r12/fpscr）、5000 词栈（arena 路径）、家栈恢复、全部错误路径与 Lua 全帧 fixture（BEFORE 修改 r0、`call_point_raw` 默认 original 绕过、显式 `original=false` 进入 hook、guest struct 写回、错误文本）；`tests/native_p4_mod.c` 三端 native 导出（hook 修改 r0/扩展栈/VFP/s2、AROUND/AFTER 读写 r1-r3 与 VFP 结果、original 绕过、错误路径）；`tests/wasm_raw_mod.c` WASM 导入与边界/错误路径。`test-runtime-mod` 见 API §M5-12 与 STATUS。
+
+## 独立导出 `rm_native_call_frame_v1`（hook 调用帧扩展，版本 1）
+
+- 形态：`RM_NATIVE_EXPORT const RmNativeCallFrameV1 *rm_native_call_frame_v1(void);`（getter；`runtime/mod_native_call.h`；72B/字段偏移由 `tests/test_native_abi.c` 锁定；`abi=1`，`RM_CALL_FRAME_API_VERSION=1`，名称宏 `RM_NATIVE_CALL_FRAME_V1_NAME`）。可选独立导出，不进 v17/992B 表。
+- 字段：`size,abi` + `arg/set_arg/result/set_result/arg_vfp/set_arg_vfp/result_vfp/set_result_vfp`（每项 `(api, call, index, ...)`，返回 0/-1）。
+  - `arg`/`set_arg`：0..3 = r0-r3；4..4099 = 入口栈词 `entry_sp + 4*(idx-4)`（每次读/写 `kernel_mapped` 校验，越界/未映射返回 -1）；与 `api->call_arg`/`api->call_set_arg` 扩展范围一致（`RM_CALL_STACK_ARG_MAX=4096`），旧 0..3 行为不变。
+  - `result`/`set_result`：0..3 = r0-r3；r0 仍为旧 `result`；r1-r3 在 original/REPLACE 返回时捕获并随 hook 链结束应用到 live CPU；重复 `call_next` 恢复缓存的 r0-r3；冲突跟踪覆盖 r0-r3 与 result r0-r3。
+  - `arg_vfp`/`set_arg_vfp`：VFP/SIMD 原始 32 位词 0..63（s0-s63 / d0-d31 / q0-q15）。BEFORE、AROUND 调用 `call_next` 之前、REPLACE 可读写 live CPU VFP 文件（参数语义）；AFTER、AROUND 调用 next 之后拒绝（`last_error`）；指令 hook 拒绝。
+  - `result_vfp`/`set_result_vfp`：词 0..63 的返回值 VFP 文件。AFTER、AROUND 调用 next 之后可读写；AROUND 调用 next 之前与 REPLACE 只允许写（短路/不调 next/REPLACE 提供结果）；读取在其余阶段拒绝；指令 hook 拒绝。修改直接应用到 live CPU VFP 文件。
+- 语义/边界：VFP 参数与结果按阶段规则直接映射 live CPU 的 256B VFP 文件；`call_next` 重复调用沿用既有缓存（r0-r3 + d0），其余 VFP 词保留 handler 的写入（不整体快照，避免每层 AROUND 保存 256B；单次 next/AFTER/REPLACE 流程下完整 VFP 输出照常生效）；栈词与 VFP 写入不产生 `RM_CONFLICT_HOOK_WRITE` 行（原生 `rm_native_call_f32/f64` 同样不记录），r0-r3、前 64 个栈词（索引 4..71）与 result r0-r3 走正常读写合并/冲突跟踪；`RM_CALL_STACK_ARG_MAX` 以内的更深栈词和 VFP 为 last-write-wins、读-改-写自然组合。`runtime_mod.c` 的 RmCall 增 `result_r[3]` 与 xtrack[64]（内部布局，非 mod ABI）。
+- 三端入口：Lua `rm.call_arg`/`rm.call_set_arg` 扩展索引 0..4099；`rm.call_result(call[, idx])`、`rm.call_set_result(call, value[, idx])` idx 0..3；`rm.call_arg_vfp`/`rm.call_set_arg_vfp`/`rm.call_result_vfp`/`rm.call_set_result_vfp`；WASM `rm_call_arg`/`rm_call_set_arg` 扩展、`rm_call_result_r`/`rm_call_set_result_r`/`rm_call_arg_vfp`/`rm_call_set_arg_vfp`/`rm_call_result_vfp`/`rm_call_set_result_vfp`；Native 本导出（`api->call_arg`/`api->call_set_arg` 也接受 0..4099）。
+- 验证：`tests/test_native_abi.c` 锁定 72B/偏移与 `RM_CALL_STACK_ARG_MAX`；`tests/test_runtime_mod.c::test_hook_frame_ext`（Lua：栈参数 10/14/15、映射边界 1028 未映射与 5000 越界、VFP 参数读写与阶段拒绝、r1-r3 结果读写、AROUND 两次 next 恢复 r0-r3/d0、AFTER 修改 r0/VFP、repeated next 其它 VFP 保留）；`tests/native_p4_mod.c`（native：旧 `api->call_arg` 与新 frame 混合写入、hook 链结果、original 绕过）；`tests/wasm_raw_mod.c`（WASM 同名导入全链路）；`tests/test_rmod_check.py::test_bindings_match_sdk` 校验 Lua/WASM 名称同步。
+
+
+## 独立导出 `rm_native_net_ldn_status_v1`（只读本机 LDN 状态，PR #75，版本 1）
+
+- 形态：`RM_NATIVE_EXPORT int rm_native_net_ldn_status_v1(const struct RmHostApi *api, RmNetLdnStatusV1 *out);`
+  （声明与名称宏 `RM_NATIVE_NET_LDN_STATUS_V1_NAME` 在 `runtime/mod_native_net.h`，结构在 `runtime/mod_ldn_status.h`）。
+  独立可选导出，不进 `RmHostApi` v17/v13；与 `rm_native_net_ldn_v1`（`RmNativeNetLdnV1` 48B 表）分离，不改变其布局；按名 `GetProcAddress`/`dlsym` 解析。
+  PR #75 合入时导出 59→60；#76/#77 后为 63；guest-call-raw 后 65；PR #79 后当前总计 **67**（见 `tools/check_host_symbols.py`）。
+- 语义：无需创建 socket、占用端口或发包，仅游戏线程读取本机 LDN 状态（离线也可读）。调用方先 `out->size = sizeof(RmNetLdnStatusV1)`（**28B**，由 `tests/test_native_abi.c` 锁定；`RmNetLdnStatusV1` 字段见 `runtime/mod_ldn_status.h` 与 API §M5-6 表）。返回 **0** 成功并写入结果；**-1** 表示参数无效或宿主未绑定 LDN，此时输出保持原值（先查返回码再使用）。
+- 只读观察：不创建/占用网络端口、不发包、不改角色/任务/伤害、不注册 hook/事件、不修改 LDN 设置；`connected`/`lag_compensation` 等仅反映本机视图，不能推断对端设置、协商状态或伤害是否结算。
+- 三端入口：Lua `local s, err = rm.net_ldn_status()`（成功 table；不可用 nil,err；旧宿主可用 `if rm.net_ldn_status then` 探测）；WASM 导入 `rm_net_ldn_status_v1(&s)`（`rmod_wasm.h` + `runtime/mod_ldn_status.h`，4 字节对齐可写缓冲；旧宿主拒绝含新导入模块）；Native 本导出（按名探测，缺失时模组回退/跳过）。
+- 验证：`tests/test_native_abi.c` 锁定 `RmNetLdnStatusV1` 28B 与字段偏移；`tests/test_runtime_mod.c` 覆盖 Lua 状态读取/离线/不可用与字段值；`tests/native_p4_mod.c`/`tests/wasm_p4_mod.c` 覆盖 native 导出与 WASM 导入；`tools/check_host_symbols.py` 导出计数；`test_rmod_check`/API 文档同步；实机 run191 覆盖 LDN 单实例会话/状态读取（真实联机双实例/Windows/Android 未测）。
+- `rm_native_net_ldn_status_v1(api, out)` is an optional independent export (`runtime/mod_native_net.h`, 28-byte `RmNetLdnStatusV1` in `runtime/mod_ldn_status.h`): 0 = status written; -1 = bad argument or LDN not bound (output untouched). Game thread only; read-only, no socket needed; v17/v13 and the 48-byte `RmNativeNetLdnV1` table are unchanged. Lua `rm.net_ldn_status()`, WASM `rm_net_ldn_status_v1(&s)`, native direct symbol.

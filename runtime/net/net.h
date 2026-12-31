@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "roomkind.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -42,7 +43,13 @@ void ldn_log_state(void);        // the state and the game's last state-changing
 // game); false: no hub.
 bool ldn_party(int *n, int *max, char *id, size_t size);
 uint32_t ldn_own_ip(void);        // 0 without a network
+// The other players in the network (not this one): their addresses and names (UTF-8, as the game gave them); how many
+int ldn_players(uint32_t *ips, char (*names)[33], int max);
 uint32_t ldn_broadcast_ip(void);
+// Hubs from the last Scan, in the order the game received them: host hunter name and marked room type. Fills up to
+// max, returns how many were stored (all found rows when max covers them). Used by the network settings page.
+typedef struct { char host[33]; uint8_t kind; } LdnFoundRoom;
+int ldn_rooms_found(LdnFoundRoom *out, int max);
 bool ldn_join_has_peer(uint32_t ip);  // that IP is a live/connected peer in the current network (live join)
 uint32_t ldn_trial_peer(void);    // the sole other connected peer's IP, or 0 if none / ambiguous (live join)
 void ldn_send(const VPacket *p, const void *data, uint32_t len);  // from a local socket: into the network
@@ -76,6 +83,7 @@ void ldn_join_from_secret(const char *secret);  // someone's Discord "Join": onl
 
 // Friends (link version 4): this install's friend code and the list, in the save folder (friends-id.bin,
 // friends.txt); the hub server tells each player which of the friends it lists are online and list it back.
+// recent-players.txt there notes the hunters met in hubs (time, friend code, name).
 #define LDN_FRIENDS_MAX 64
 // (BUSY: their FriendStatus is Do Not Disturb: online, without a hub to join)
 enum { LDN_FRIEND_UNKNOWN, LDN_FRIEND_OFFLINE, LDN_FRIEND_ONLINE, LDN_FRIEND_HOSTING, LDN_FRIEND_IN_HUB, LDN_FRIEND_BUSY };
@@ -115,8 +123,13 @@ int ldn_friend_account_ids(uint64_t *out, int max);
 int ldn_game_friends(uint64_t *ids, char (*names)[33], int max);  // the same, with the names in our list
 // Autokick ([Multiplayer] AutokickCheaters): the hub we host sends the hunter in that player slot away (with a notice to
 // that player, then a 5-minute ban); false: not the host, or which player has the slot can't be told. name may be NULL.
-enum { LDN_KICK_CLASS = 1, LDN_KICK_STYLE, LDN_KICK_MOVES };
+enum { LDN_KICK_CLASS = 1, LDN_KICK_STYLE, LDN_KICK_MOVES, LDN_KICK_SWAP, LDN_KICK_DRINK };  // (SWAP: moves of another style)
 bool ldn_autokick(int slot, int why, const char *name);
+// The host's own kick (hle/questkick.c), with the same ban: can the hunter in that slot be kicked, and which station it is.
+// members: the player slots the game has in the hub, a bit each. ldn_kick: false if that slot isn't station ip any more.
+enum { LDN_KICK_GONE, LDN_KICK_UNSURE, LDN_KICK_READY };  // (UNSURE: which station has the slot can't be told)
+int ldn_kick_target(int slot, uint32_t members, uint32_t *ip);
+bool ldn_kick(int slot, uint32_t members, uint32_t ip, const char *name);
 void ldn_autokick_tick(int my_slot);  // each frame: our slot to the host (a station), the kicks when due (the host)
 void friends_aux_received(const void *data, uint32_t len);  // an F_AUX message from another game (0xE9: a friend hello)
 
@@ -124,6 +137,14 @@ void friends_aux_received(const void *data, uint32_t len);  // an F_AUX message 
 void vsock_deliver(const VPacket *p, const void *data, uint32_t len);  // from the network to the local sockets
 void vsock_peer_gone(uint32_t ip);  // a node left: its TCP connections end
 void vsock_network_down(void);      // the network is gone: every connection ends, queues empty
+
+// handshake.c: B4-min minimal handshake (HELLO only; wiring slice 1). Host state lives in mod_handshake_host.c;
+// this adapter binds LDN/vsock/clock/identity/config and the port-47360 virtual UDP socket. No new thread.
+void handshake_init(void);       // main.c: after runtime_mods_init (identity mapping loaded), before the game starts
+void handshake_shutdown(void);   // clean exit: close the UDP socket (report then formats handshake:null)
+void handshake_tick(void);       // each frame, from the game's input polling (same place as hitsync_tick)
+void handshake_udp_received(uint32_t src_ip, const uint8_t *data, size_t len);  // vsock_deliver intercept, port 47360
+#define RM_HANDSHAKE_UDP_PORT 47360  // reserved: every UDP datagram to this port is consumed by the handshake
 
 // emsync.c: small monsters synced between the players in a zone
 void emsync_tick(void);             // each frame, from the game's input polling
@@ -143,6 +164,7 @@ void hpscale_tick(void);            // each frame, from the game's input polling
 void hpscale_aux_received(const void *data, uint32_t len);
 
 // Mid-quest join (XTH live-join; runtime/hle/quest_flow_trace.c, runtime/net/quest_join_trial.c):
+struct Cpu;
 bool quest_join_trial_enabled(void);
 bool quest_join_trial_receive(const VPacket *p, const void *data, uint32_t len);
 // Game-thread, read-only two-peer native slot consistency check.
@@ -156,10 +178,23 @@ const char *quest_live_join_status(void);
 bool quest_live_join_block_monster_action(uint32_t enemy);
 int quest_live_join_world_role(void);
 bool quest_live_join_receive(const VPacket *p, const void *data, uint32_t len);
-struct Cpu;
 void quest_B_entry_poll(struct Cpu *c);     // game thread, each frame (runtime/hle/input.c)
 void quest_live_join_poll(struct Cpu *c);   // game thread, each frame
 void quest_join_actor_poll(struct Cpu *c);  // game thread, each frame
+
+// hle/latejoin.c: a quest joined after its host departed; who can do it is told to the others
+void latejoin_tick(struct Cpu *c);  // game thread, each frame
+void latejoin_aux_received(const void *data, uint32_t len);
+int latejoin_started_with(void);     // the hunters the quest started with, once somebody came late to it; 0: nobody did
+void latejoin_udp_received(uint32_t src_ip, const void *data, uint32_t len);  // in crossplay, a datagram to this port:
+bool latejoin_open_quest(void);  // another hunter in the hub has an open Late Join quest (UI thread)
+// XTH mid-join fallback: feed the Late Join state exchange with the sidecar admission's players.
+void latejoin_xth_host_join(uint32_t slot, uint32_t quest, uint32_t started_with);
+void latejoin_xth_host_leave(uint32_t slot);
+void latejoin_xth_guest_join(uint32_t host_slot, uint32_t quest, uint32_t started_with);
+void latejoin_xth_guest_leave(void);
+void latejoin_xth_reset(void);
+#define LATEJOIN_UDP_PORT 47319     // the emulators' Late Join plugin's port (crossplay)
 
 #ifdef __cplusplus
 }

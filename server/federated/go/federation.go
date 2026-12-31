@@ -50,6 +50,7 @@ const (
 	fedQueryTTL    = 10 * time.Second       // how long a forwarded query id is remembered
 	fedSeenMax     = 4096                   // ids kept (a flood of queries cannot grow it)
 	fedIdle        = 60 * time.Second       // an unused control connection is closed, not trusted forever
+	controlIdle    = 90 * time.Second       // server-side idle limit, a little above the client's fedIdle
 	controlRetry   = 5 * time.Minute        // a peer whose control port is closed is tried again after this
 	controlDial    = 700 * time.Millisecond // then the game port's HELLO3 takes over quickly
 	fedTimeout     = 1500 * time.Millisecond
@@ -541,7 +542,11 @@ func appendJoinFriends(req []byte, friends [][friendLen]byte) []byte {
 
 func (s *Server) serveRequests(c net.Conn, ip, peerTag string, version int, control bool, modCaps bool) {
 	for {
-		c.SetReadDeadline(time.Now().Add(s.cfg.HandshakeTime))
+		idle := s.cfg.HandshakeTime
+		if control {
+			idle = controlIdle
+		}
+		c.SetReadDeadline(time.Now().Add(idle))
 		t, p, err := readFrame(c, fedMaxFrame)
 		if err != nil {
 			return
@@ -885,6 +890,7 @@ func (fs *fedState) aliasFor(origin string, id uint64, avoid map[uint64]bool) ui
 
 func (fs *fedState) ingest(peer int, room [16]byte, hubs []remoteHub, rttMS uint64, err error, avoid map[uint64]bool) {
 	now := time.Now()
+	hubs = allowedHubs(hubs)
 	if peer >= 0 && peer < len(fs.peers) {
 		if err != nil {
 			fs.peers[peer].lastErr = err.Error()
@@ -908,6 +914,9 @@ func (fs *fedState) ingest(peer int, room [16]byte, hubs []remoteHub, rttMS uint
 		}
 	}
 	for _, h := range hubs {
+		if blockedMod(h.mods) != "" {
+			continue
+		}
 		origin := h.origin
 		if origin == "" && peer < len(fs.peers) {
 			origin = fs.peers[peer].cfg.Key
@@ -937,6 +946,9 @@ func (fs *fedState) ingestFind(peer int, hubs []remoteHub, avoid map[uint64]bool
 	now := time.Now()
 	var out []uint64
 	for _, h := range hubs {
+		if blockedMod(h.mods) != "" {
+			continue
+		}
 		origin := h.origin
 		if origin == "" && peer < len(fs.peers) {
 			origin = fs.peers[peer].cfg.Key
@@ -967,7 +979,7 @@ func (fs *fedState) ingestFind(peer int, hubs []remoteHub, avoid map[uint64]bool
 
 func (fs *fedState) get(alias uint64) *remoteHub {
 	r := fs.remote[alias]
-	if r == nil || time.Since(r.seen) >= fedRemoteTTL {
+	if r == nil || time.Since(r.seen) >= fedRemoteTTL || blockedMod(r.mods) != "" {
 		return nil
 	}
 	c := *r
@@ -1292,6 +1304,9 @@ func (s *Server) federatedListEntries(room [16]byte, linkProto uint16, local []l
 	}
 	var out []listEntry
 	for _, r := range remote {
+		if blockedMod(r.mods) != "" {
+			continue
+		}
 		if !set.serves(r.proto) || set.group(r.proto) != group {
 			continue
 		}

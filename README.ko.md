@@ -60,6 +60,7 @@ Windows, Linux, Android, HarmonyOS 휴대폰에서 다시 구현했으며 렌더
 | **연합 허브 서버** | 집회소 서버에는 원본 Go 구현과 Go·Python·Rust **MHGF v3** 연합 구현이 함께 있습니다. TLS 제어 평면, 서명된 서버 광고, 직접/릴레이 피어 연결로 서로 다른 서버의 집회소를 연결합니다: [server/README.md](server/README.md), [docs/FEDERATION.md](docs/FEDERATION.md) |
 | **멀티플레이 옵션** | 플레이어 간 소형 몬스터 동기화, 플레이어 수에 따른 몬스터 체력 배율(선택), 멀티플레이 집회소에서 마을 퀘스트 플레이, 긴급 및 이명 퀘스트 클리어를 모두에게 인정. **중간 합류**(Mid-join, XTH에서 가져옴): 이미 같은 방에 있는 플레이어가 진행 중인 퀘스트에 네트워크 설정 페이지에서 합류할 수 있습니다([docs/MIDJOIN.md](docs/MIDJOIN.md) 참고) |
 | **편의 기능** | 건너뛸 수 없는 컷신을 A로 빨리 감기, 게임 내 PC 설정 메뉴(F1 또는 `Plus`+`Minus`), Discord Rich Presence |
+| **늦은 합류(Late join)** | 실험적: 집회소의 퀘스트는 그 퀘스트에 있는 모든 헌터가 이 옵션을 켜 두면 호스트가 출발한 뒤에도 합류할 수 있습니다(크로스플레이 집회소의 에뮬레이터 플레이어는 [Late Join 플러그인](https://github.com/Huss3A/MHGU-LateJoin) 필요). 퀘스트 보드에 합류 가능 여부가 표시됩니다. |
 | **랙 보정** | 최신 세대 몬스터 헌터 게임과 비슷한 네트워크 수정 및 개선된 넷코드 |
 | **커스텀 드라이버(Android)** | 설정의 Android 탭에서 직접 준비한 Vulkan 드라이버(예: Mesa Turnip 빌드)로 게임을 실행합니다: `drivers/` 폴더, `.zip` 가져오기, 선택하지 않으면 시스템 드라이버. 자세한 내용: [docs/CUSTOM-DRIVERS.md](docs/CUSTOM-DRIVERS.md) |
 | **모드** | 에뮬레이터에서 작동하는 거의 모든 모드가 여기서도 작동합니다. Forge 플러그인도 네이티브로 지원합니다([모드](#모드))! |
@@ -69,7 +70,7 @@ Windows, Linux, Android, HarmonyOS 휴대폰에서 다시 구현했으며 렌더
 
 ## 요구 사항
 
-- OS: Windows 10/11 64비트, 또는 glibc 2.39 이상의 64비트 Linux. 다음 Linux 배포판에서 작동이 확인되었습니다(Vulkan 지원 필요):
+- OS: Windows 7 이상 64비트, 또는 glibc 2.39 이상의 64비트 Linux. 다음 Linux 배포판에서 작동이 확인되었습니다(Vulkan 지원 필요):
     - Ubuntu 24.04
     - Linux Mint 22
     - Debian 13
@@ -335,6 +336,7 @@ LAN이나 VLAN에서는 별도 설정 없이 바로 작동합니다. 같은 네�
 - **친구 요청**(기본값 On): 거절한 요청은 게임을 재시작할 때까지, 또는 직접 그 플레이어를 추가하기 전까지 거절된 상태로 남습니다. 이 설정을 끄면 요청을 전혀 받지 않으며, 친구 코드도 집회소에서 공유되지 않지만 다른 사람을 코드로 추가하는 것은 여전히 가능합니다.
 - **친구 제거**: 삭제한 친구는 삭제 목록(`friends.txt`)에 남아, 직접 다시 추가하기 전까지 친구 요청이 돌아오지 않습니다. 상대 게임의 친구 목록에서도 내가 빠집니다(최신 집회소 서버 기준).
 - **Discord**: Rich Presence가 켜져 있으면, 자리가 남은 집회소에 있을 때 Discord 친구가 내 프로필의 "Join"으로 참가할 수 있습니다.
+- **최근 만난 사냥꾼**: 세이브 폴더의 `recent-players.txt`에 집회소에서 만난 사냥꾼의 시간, 친구 코드, 이름이 최신순으로 저장됩니다. 상대가 나갔거나 게임이 비정상 종료된 뒤 다시 찾을 때 유용합니다. 에뮬레이터 사용자와 **친구 요청**을 끈 사용자는 기록되지 않습니다. 이 파일에는 다른 사람의 친구 코드가 있으니 공개하지 마세요.
 - 친구 코드와 친구 목록은 `mhguxx-relink.ini`가 아니라 세이브 폴더(`friends-id.bin`, `friends.txt`)에 저장되므로 설정을 공유해도 이 정보는 공유되지 않습니다. 세이브를 옮길 때 친구 코드를 유지하려면 `friends-id.bin`을 함께 옮기세요.
 
 ### 에뮬레이터와 크로스플레이 (실험적)
@@ -499,7 +501,8 @@ RoomPassword =       ; 선택 사항: 룸 비밀번호
      mingw-w64-ucrt-x86_64-clang mingw-w64-ucrt-x86_64-lld mingw-w64-ucrt-x86_64-pkgconf \
      mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-libusb mingw-w64-ucrt-x86_64-shaderc \
      mingw-w64-ucrt-x86_64-nasm mingw-w64-ucrt-x86_64-vulkan-headers mingw-w64-ucrt-x86_64-vulkan-loader \
-     mingw-w64-ucrt-x86_64-vulkan-memory-allocator
+     mingw-w64-ucrt-x86_64-vulkan-memory-allocator \
+     mingw-w64-ucrt-x86_64-opus
    ```
 
    FFmpeg(게임 동영상용)는 설치하지 않습니다. 첫 빌드 때 소스를 다운로드해 동영상에 필요한 작은 부분만
@@ -660,7 +663,7 @@ Windows에서는 WSL의 Arch Linux(`wsl --install -d archlinux`)로 Windows 체�
 ```bash
 pacman -Syu --needed make git clang lld python cmake vulkan-headers vulkan-icd-loader nasm vulkan-swrast \
     libx11 libxcursor libxext libxfixes libxi libxrandr libxss libxtst wayland wayland-protocols libxkbcommon \
-    libdecor pipewire libpulse alsa-lib systemd-libs dbus libusb rust
+    libdecor pipewire libpulse alsa-lib systemd-libs dbus libusb rust opus
 mkdir -p /usr/local/include/vma && cp /mnt/c/msys64/ucrt64/include/vma/vk_mem_alloc.h /usr/local/include/vma/
 make -j16 B=build-linux O=obj-linux     # 저장소에서, /mnt/c/... 아래
 ```

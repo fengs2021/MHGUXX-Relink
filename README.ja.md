@@ -59,6 +59,7 @@ Windows、Linux、Android、HarmonyOS スマートフォン向けに再実装さ
 | **フェデレーション型ハブサーバー** | ハブサーバーには、オリジナルの Go 実装に加え、Go、Python、Rust による **MHGF v3** フェデレーション実装が用意されています。署名付きアドバタイズを伴う TLS によりサーバー間のハブを連携し、ピア間は直接接続またはリレーで接続します：[server/README.md](server/README.md)、[docs/FEDERATION.md](docs/FEDERATION.md) |
 | **マルチプレイオプション** | 小型モンスターの同期、プレイヤー数に応じたモンスター体力の任意スケーリング、集会所でプレイ可能な村クエスト、緊急クエストや二名（Deviant）クエストのクリア実績を全員に付与。**途中参加（Mid-join）**（XTH から改変）：すでに同じ部屋にいるプレイヤーは、**Network** 設定ページ（F1 メニュー）から進行中のクエストに参加できます（[docs/MIDJOIN.md](docs/MIDJOIN.md) を参照） |
 | **QoL（快適性）** | A ボタンでスキップできないカットシーンを早送り、ゲーム内 PC 設定メニュー（F1 または `Plus`+`Minus`）、Discord Rich Presence |
+| **途中参加（Late join）** | 実験的：集会所のクエストは、そのクエストにいる全ハンターがこのオプションをオンにしていれば、ホストが出発した後も参加できます（クロスプレイのハブにいるエミュレータープレイヤーは [Late Join プラグイン](https://github.com/Huss3A/MHGU-LateJoin) が必要）。クエストボードに参加可能かどうかが表示されます。 |
 | **ラグ補償** | ネットワークの修正と改善されたネットコード。新世代の Monster Hunter 作品に近いものです。 |
 | **カスタムドライバー（Android）** | 設定メニューの **Android** タブから、自分で用意した Vulkan ドライバー（Mesa の Turnip ビルドなど）でゲームを実行できます：`drivers/` フォルダー、`.zip` のインポート、未選択時はシステムドライバーを使用。詳細：[docs/CUSTOM-DRIVERS.md](docs/CUSTOM-DRIVERS.md) |
 | **MOD** | エミュレーターで動作する MOD はほぼすべてここでも動作します。Forge プラグインにもネイティブ対応しています（[MOD](#mod)）！ |
@@ -68,7 +69,7 @@ Windows、Linux、Android、HarmonyOS スマートフォン向けに再実装さ
 
 ## 動作環境
 
-- OS：64 ビットの Windows 10/11、または glibc 2.39 以降の 64 ビット Linux。以下の Linux ディストリビューションで動作を確認済みです（Vulkan 対応が必要）：
+- OS：64 ビットの Windows 7 以降、または glibc 2.39 以降の 64 ビット Linux。以下の Linux ディストリビューションで動作を確認済みです（Vulkan 対応が必要）：
     - Ubuntu 24.04
     - Linux Mint 22
     - Debian 13
@@ -350,6 +351,7 @@ IP アドレスを設定する必要があります。（`Join = xxx.xxx.xxx.xxx
 - **Remove friends**：削除したフレンドは削除済みリスト（`friends.txt`）に記録されるため、自分から改めて追加しない限り、相手からのリクエストは再び届きません。
   また、相手側のゲームの一覧からも自分が外れます（最新のハブサーバーを使用している場合）。
 - **Discord**：Rich Presence がオンの場合、空きのあるハブにいる間は、Discord のフレンドがあなたのプロフィールの「Join」から参加できます。
+- **最近会ったプレイヤー**：セーブフォルダーの `recent-players.txt` に、ハブで会ったハンターの時刻・フレンドコード・名前が記録されます（新しいものが末尾）。相手が退出した後やゲームがクラッシュした後に見つけ直すためのものです。エミュレーターのプレイヤーと、**フレンドリクエスト**をオフにしたプレイヤーは記録されません。他の人のフレンドコードが含まれるため、このファイルを公開しないでください。
 - フレンドコードとフレンドリストはセーブフォルダー（`friends-id.bin`、`friends.txt`）に保存され、`mhguxx-relink.ini` には保存されません。
   そのため、設定を共有してもこれらが共有されることはありません。セーブデータを移行するときは、フレンドコードを維持するために `friends-id.bin` も保持してください。
 
@@ -540,7 +542,8 @@ MOD、エンジンモジュールのどこで起きたのかを判別できま�
      mingw-w64-ucrt-x86_64-clang mingw-w64-ucrt-x86_64-lld mingw-w64-ucrt-x86_64-pkgconf \
      mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-libusb mingw-w64-ucrt-x86_64-shaderc \
      mingw-w64-ucrt-x86_64-nasm mingw-w64-ucrt-x86_64-vulkan-headers mingw-w64-ucrt-x86_64-vulkan-loader \
-     mingw-w64-ucrt-x86_64-vulkan-memory-allocator
+     mingw-w64-ucrt-x86_64-vulkan-memory-allocator \
+     mingw-w64-ucrt-x86_64-opus
    ```
 
    FFmpeg（ゲーム内のムービー用）はインストールしません。初回ビルド時にソースをダウンロードし、ムービーに必要な小さな部分だけを実行ファイルに組み込みます（後述の「FFmpeg」
@@ -686,7 +689,7 @@ Windows からは、Arch Linux を入れた WSL（`wsl --install -d archlinux`�
 ```bash
 pacman -Syu --needed make git clang lld python cmake vulkan-headers vulkan-icd-loader nasm vulkan-swrast \
     libx11 libxcursor libxext libxfixes libxi libxrandr libxss libxtst wayland wayland-protocols libxkbcommon \
-    libdecor pipewire libpulse alsa-lib systemd-libs dbus libusb rust
+    libdecor pipewire libpulse alsa-lib systemd-libs dbus libusb rust opus
 mkdir -p /usr/local/include/vma && cp /mnt/c/msys64/ucrt64/include/vma/vk_mem_alloc.h /usr/local/include/vma/
 make -j16 B=build-linux O=obj-linux     # in the repository, under /mnt/c/...
 ```

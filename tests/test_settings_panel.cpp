@@ -10,6 +10,7 @@
 #include "overlay.h"
 #include "modorder.h"
 #include "net/net.h"
+#include "platform.h"
 #include "imgui_internal.h"
 #include <SDL3/SDL.h>
 #include <cassert>
@@ -23,6 +24,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <vector>
 static int requested;
 extern "C" const char *g_game_dir = "obj/settings-test/game";  // (modorder.c compares archives with the game's)
 extern "C" volatile uint64_t g_present_count = 0;  // (runtime/ui.c's frame counter: config.c's model previews read it)
@@ -72,10 +74,24 @@ extern "C" bool plat_file_stamp(const char *path, uint64_t *size, int64_t *mtime
     *mtime = *change = (int64_t)time.time_since_epoch().count();
     return true;
 }
-
+extern "C" bool plat_list_dir(const char *, PlatListFn, void *) { return false; }  // (no merges made here)
+extern "C" bool plat_use_begin(const char *) { return false; }
+extern "C" void plat_use_share(void) {}
 extern "C" int ldn_hub_status(const char *, const char *, int *, int *) { return 0; }
+extern "C" bool voice_test_on(void) { return false; }
+extern "C" void voice_test(bool) {}
+extern "C" void voice_preview(int, int) {}
+extern "C" float voice_mic_level(void) { return 0; }
+extern "C" const char *voice_error(void) { return ""; }
+extern "C" int voice_player_volume(uint32_t) { return 100; }
+extern "C" void voice_set_player_volume(uint32_t, int) {}
+extern "C" int ldn_players(uint32_t *, char (*)[33], int) { return 0; }
 extern "C" void ldn_hub_check(const char *, const char *) {}
-extern "C" void quest_live_join_request(void) {}  // (XTH mid-join: the row only fires the request; no game thread here)
+static int livejoin_requests, notices;
+static bool latejoin_open;
+extern "C" void quest_live_join_request(void) { livejoin_requests++; }  // (XTH mid-join: the row only fires the request; no game thread here)
+extern "C" bool latejoin_open_quest(void) { return latejoin_open; }  // (Late Join: no game thread here)
+extern "C" void overlay_notice(const char *, const char *) { notices++; }  // (the F1 join action may show a notice)
 extern "C" bool ldn_session_code(char *, size_t) { return false; }
 extern "C" bool ldn_join_code(const char *, const char *) { return true; }
 extern "C" int ldn_invite_state(char *code, size_t size) { if (code) snprintf(code, size, "ABCD-EFGH"); return 0; }
@@ -88,19 +104,30 @@ extern "C" const char *ldn_friend_invite(const char *) { return nullptr; }
 extern "C" int ldn_friend_requests(LdnRequest *, int) { return 0; }
 extern "C" void ldn_friend_request_answer(const char *, bool) {}
 extern "C" int ldn_hub_hunters(LdnHunter *, int) { return 0; }
+extern "C" int ldn_rooms_found(LdnFoundRoom *out, int max) {
+    if (!out || max < 2) return 0;
+    snprintf(out[0].host, sizeof out[0].host, "Vanilla Host");
+    out[0].kind = ROOM_KIND_NO_MODS;
+    snprintf(out[1].host, sizeof out[1].host, "Modded Host");
+    out[1].kind = ROOM_KIND_MODDED;
+    return 2;
+}
 extern "C" bool forge_plugins_have(int) { return false; }  // (no Forge plugins started)
 extern "C" int forge_plugin_titles(const char **, int) { return 0; }
-// (cheats.c: two cheats, a master code and one that can be turned off)
-static bool cheat_on[2] = {true, true};
-extern "C" int cheats_count(void) { return 2; }
-extern "C" void cheats_rescan(void) {}
-extern "C" const char *cheats_name(int i) { return i ? "Test cheat" : "Master"; }
+// (cheats.c: a master code and two that can be turned off, until the test reads the list again)
+struct TestCheat { std::string name; bool on; };
+static std::vector<TestCheat> cheat_list = {{"Master", true}, {"First", true}, {"Second", true}};
+static unsigned cheat_version;
+extern "C" int cheats_count(void) { return (int)cheat_list.size(); }
+extern "C" void cheats_rescan(void) { cheat_version++; }
+extern "C" unsigned cheats_version(void) { return cheat_version; }
+extern "C" const char *cheats_name(int i) { return cheat_list[i].name.c_str(); }
 extern "C" const char *cheats_file(int i) { (void)i; return "test.txt"; }
-extern "C" bool cheats_master(int i) { return i == 0; }
-extern "C" bool cheats_on(int i) { return cheat_on[i]; }
+extern "C" bool cheats_master(int i) { return cheat_list[i].name == "Master"; }
+extern "C" bool cheats_on(int i) { return cheat_list[i].on; }
 extern "C" bool cheats_set(const bool *on, int n, char *, size_t) {
-    for (int i = 0; i < n && i < 2; i++)
-        cheat_on[i] = on[i];
+    for (int i = 0; i < n && i < (int)cheat_list.size(); i++)
+        cheat_list[i].on = on[i];
     return true;
 }
 extern "C" bool cheats_add(const char *, char *err, size_t n) {  // (Add a cheat: not reached here)
@@ -920,11 +947,26 @@ int main() {
     assert(config_live_bind(BIND_B, 0) == SDL_SCANCODE_SPACE && !config_live_bind(BIND_B, 1));
     tab();
     selected("port");
-    // Mid-quest join (XTH live join): both Network rows exist; Join is enabled while Allow is on.
-    down_to("livejoin.allow");
-    selected("livejoin.allow");
+    // Room types: the row exists and the last search's marked hubs are listed with their host names.
+    down_to("room.type");
+    selected("room.type");
+    down_to("rooms.0");
+    selected("rooms.0");
+    down_to("rooms.1");
+    selected("rooms.1");
+    press(ImGuiKey_Home);
+    selected("port");
+    // Joining ongoing quests: one master switch for Late Join and the XTH fallback, then the F1 action.
+    down_to("join.allow");
+    selected("join.allow");
     down_to("livejoin.join");
     selected("livejoin.join");
+    latejoin_open = true;
+    confirm();  // LateJoin is open: the row points at the Quest Board and does not start XTH.
+    assert(livejoin_requests == 0 && notices == 1);
+    latejoin_open = false;
+    confirm();  // otherwise the XTH fallback request is the one sent.
+    assert(livejoin_requests == 1);
     press(ImGuiKey_Home);
     selected("port");
     press(ImGuiKey_GamepadL1);
@@ -969,6 +1011,8 @@ int main() {
     selected("code.join");  // (the Friends tab: Session code is disabled without a hub)
     tab();
     selected("sync");  // (the Hub heading first)
+    down_to("acceptmodded");
+    selected("acceptmodded");
     down_to("rewards.hold");
     // The HP presets: two buttons on one line; left / right go between them, up / down treat the line as one row
     down();
@@ -1165,6 +1209,18 @@ int main() {
     fs::remove_all("obj/settings-test/mods/Eee");
     tab();
     selected("cheats.add");  // (the Cheats tab: Add a cheat, then the cheats)
+    // The list read again with the menu open (Reload mods): an unsaved change stays with its cheat, not its place
+    press(ImGuiKey_End);
+    press(ImGuiKey_GamepadDpadUp);
+    selected("cheat.2");
+    confirm();
+    assert(settings_panel_dirty());
+    cheat_list = {{"Master", true}, {"Second", true}, {"New", true}, {"Newer", true}};
+    cheats_rescan();
+    idle();
+    press(ImGuiKey_GamepadFaceUp);  // (saves)
+    assert(!settings_panel_dirty());
+    assert(cheat_list[0].on && !cheat_list[1].on && cheat_list[2].on && cheat_list[3].on);
     tab();
     selected("language");
     tab();
@@ -1307,7 +1363,7 @@ int main() {
     press(ImGuiKey_Home);
     selected("language");
     // Save folder (PC): Choose folder opens the system's picker, whose folder lands in the draft; Save keeps it
-    down(8);  // (theme, scale, detach, menu.confirm, icons, confirm.exit, updates, bonus)
+    down(9);  // (theme, scale, detach, menu.confirm, icons, confirm.exit, updates, update.notice, bonus)
     selected("bonus");
     down();
     selected("save.location");
@@ -1581,6 +1637,10 @@ int main() {
         selected("touch.floating_left");
         confirm();
         assert(!config_live_touch_floating_left());  // waits for Save
+        // Camera speed (touch look): 1.0 -> 1.05 with right
+        down();
+        selected("touch.camera_speed");
+        press(ImGuiKey_GamepadDpadRight);
         // Hide with controller (PC default off): toggled on here; a connected controller hides the controls at runtime
         down();
         selected("touch.hidewithcontroller");
@@ -1621,6 +1681,8 @@ int main() {
         assert(config_editable().touch_look == 7 && config_live_touch_look() == 7);
         assert(config_editable().touch_opacity == 80 && config_live_touch_opacity() == 80);
         assert(config_editable().touch_floating_left && config_live_touch_floating_left());
+        assert(config_editable().touch_camera_speed > 1.0f &&
+               config_live_touch_camera_speed() == config_editable().touch_camera_speed);
         assert(config_editable().touch_hide_with_controller && config_live_touch_hide_with_controller());
         assert(!strcmp(config_editable().touch_combo[0], "a+x") && !strcmp(config_editable().touch_combo_name[0], "Heal"));
         assert(!config_editable().touch_combo[1][0] && !config_editable().touch_combo_name[1][0]);

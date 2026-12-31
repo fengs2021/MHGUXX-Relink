@@ -36,6 +36,9 @@
 #include "../../runtime_render_hooks.h"
 #include "../../mod_native_render.h"
 #include "vk.h"
+#ifdef MHGU_SCENE_EFFECTS
+#include "../../effects/scene_effects.h"
+#endif
 #ifdef MHGU_OHOS
 #include "../../platform/ohos_xengine.h"
 #endif
@@ -513,6 +516,11 @@ VkSpan vk_readback(uint64_t size) {
 static struct { uint64_t addr, size, gen; VkSpan span; } gcopy[GCOPY_TAB];
 static uint64_t gcopy_gen = 1;  // bumped per submission and when guest memory is written mid-list
 static void guest_copy_new_submission(void) { gcopy_gen++; }
+static const void *guest_copy_sent(uint64_t addr, uint64_t size) {  // (debug) this submission's copy, NULL if not there any more
+    uint64_t h = (addr * 0x9E3779B97F4A7C15ull) ^ (size * 0xC2B2AE3D27D4EB4Full);
+    uint32_t slot = (uint32_t)(h ^ (h >> 32)) & (GCOPY_TAB - 1);
+    return gcopy[slot].gen == gcopy_gen && gcopy[slot].addr == addr && gcopy[slot].size == size ? gcopy[slot].span.ptr : NULL;
+}
 static VkSpan guest_copy(uint64_t addr, uint64_t size) {
     uint64_t h = (addr * 0x9E3779B97F4A7C15ull) ^ (size * 0xC2B2AE3D27D4EB4Full);
     uint32_t slot = (uint32_t)(h ^ (h >> 32)) & (GCOPY_TAB - 1);
@@ -1800,6 +1808,30 @@ static uint32_t pass_natt;
 // at 1080p 4x on a Radeon iGPU) isn't needed again
 static bool pass_ds_written;
 static ScenePass scene_pass;
+#ifdef MHGU_SCENE_EFFECTS
+// Never retain image views outside this render pass and its immediate LOAD continuation.
+static VkImageView fx_views[2];
+static bool fx_same_pass;
+static VkImage fx_sources[2];
+static bool fx_resolve_ok;
+static unsigned fx_resolved[2];
+static int fx_resolve(unsigned mask) {
+    if (in_pass || !fx_same_pass || !pass_msaa || pass_samples != 4 || pass_natt != 2 || (mask & ~3u)) return 0;
+    for (unsigned i = 0; i < 2; ++i) if (mask & (1u << i)) {
+        TexBackend *b = pass_att[i];
+        if (!b || !b->ms || !b->ms_valid || b->ms->samples != 4 || b->image != fx_sources[i]) return 0;
+        // The normal end-of-pass dirty marking follows this hook. Publish the actual attachment now.
+        b->ms_dirty = true;
+        fx_resolve_ok = false;
+        vk_ms_resolve(b);
+        if (!fx_resolve_ok) { b->ms_dirty = true; return 0; }
+        if (++fx_resolved[i] == 1 || !(fx_resolved[i] % 60))
+            LOG("[scene-effects] resolve plane=%u count=%u frame=%llu samples=4 depthPolicy=sample0\n",
+                i, fx_resolved[i], (unsigned long long)g_present_count);
+    }
+    return 1;
+}
+#endif
 static VkImageView scene_color_view, scene_depth_view;
 static bool scene_resolving;
 static VkPipelineLayout pc_layout(void);
@@ -1858,6 +1890,19 @@ void vk_end_pass(void) {
     }
 #endif
     in_pass = false;
+#ifdef MHGU_SCENE_EFFECTS
+    if (fx_same_pass && scene_pass_ready(&scene_pass) && !vk_exiting()) {
+        const SceneEffectsTarget target = {
+            g_vk.phys, g_vk.dev, g_vk.queue, g_vk.qfam, vk_cmd(), pass_color[0], pass_depth,
+            {fx_views[0], fx_views[1]}, pass_w, pass_h, pass_samples, g_present_count,
+            vk_pending_seq(), vk_completed_seq(), {fx_sources[0], fx_sources[1]}, fx_resolve
+        };
+        if (scene_effects_record(&target)) ss_forget();
+    }
+    fx_same_pass = false;
+    fx_views[0] = fx_views[1] = VK_NULL_HANDLE;
+    fx_sources[0] = fx_sources[1] = VK_NULL_HANDLE;
+#endif
     if (filtered) {
         // vk_render_pass uses GENERAL and external dependencies covering
         // depth writes and fragment reads. Never sample a live attachment.
@@ -2059,6 +2104,9 @@ void vk_ms_resolve(TexBackend *b) {
         vkCmdEndRenderPass(cb);
         ss_forget();
     }
+#ifdef MHGU_SCENE_EFFECTS
+    fx_resolve_ok = !depth || r != NULL;
+#endif
     if (gp_active) {
         char l[64];
         snprintf(l, sizeof l, "  resolve %s %ux%u @%p", depth ? "depth" : "colour", b->width, b->height, (void *)b);
@@ -2460,9 +2508,40 @@ static void begin_pass(void) {
     pass_draws_at = stat_draws;
     // Use the attachment view, not the guest storage format. After the
     // game's FXAA pass, even a full-size depth target can be a menu preview.
-    bool eligible = rm_scene_pending() && aa_pass_frame != g_present_count && !fsr_standin && !pass_models &&
+    bool want_scene = rm_scene_pending();
+#ifdef MHGU_SCENE_EFFECTS
+    const bool want_effect = scene_effects_pending();
+    want_scene = want_scene || want_effect;
+#endif
+    bool eligible = want_scene && aa_pass_frame != g_present_count && !fsr_standin && !pass_models &&
                     pass_ncolor == 1 && scene_fx_color(pass_color[0]) && pass_depth != VK_FORMAT_UNDEFINED &&
                     pass_depth != VK_FORMAT_S8_UINT && pass_w == g_render_host[0] && pass_h == g_render_host[1];
+#ifdef MHGU_SCENE_EFFECTS
+    fx_same_pass = eligible && want_effect && nviews == 2 && fb_n == 2 &&
+                   ((pass_samples == 1 && !pass_msaa) ||
+                    (pass_samples == 4 && pass_msaa && pass_natt == 2 &&
+                     att[0]->ms && att[1]->ms && att[0]->ms->samples == 4 && att[1]->ms->samples == 4)) &&
+                   att[0] != att[1] && att[0]->samples == 1 && att[1]->samples == 1;
+    if (fx_same_pass) {
+        fx_views[0] = views[0]; fx_views[1] = views[1];
+        fx_sources[0] = fx_sources[1] = VK_NULL_HANDLE;
+        // Only full base images. vk_tex() creates these with TRANSFER_SRC.
+        bool base_color = !st.rt.has_cview[0] ||
+            ((!(st.rt.cview[0].setmask & 1) || !st.rt.cview[0].base_level) &&
+             (!(st.rt.cview[0].setmask & 2) || !st.rt.cview[0].min_layer));
+        if (base_color && !st.rt.has_dview &&
+            att[0]->base_type == VK_IMAGE_VIEW_TYPE_2D && att[1]->base_type == VK_IMAGE_VIEW_TYPE_2D &&
+            att[0]->width == pass_w && att[0]->height == pass_h &&
+            att[1]->width == pass_w && att[1]->height == pass_h &&
+            att[0]->aspect == VK_IMAGE_ASPECT_COLOR_BIT && (att[1]->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+            att[1]->format == pass_depth &&
+            (att[0]->format == pass_color[0] ||
+             (att[0]->format == VK_FORMAT_R8G8B8A8_SRGB && pass_color[0] == VK_FORMAT_R8G8B8A8_UNORM) ||
+             (att[0]->format == VK_FORMAT_R8G8B8A8_UNORM && pass_color[0] == VK_FORMAT_R8G8B8A8_SRGB))) {
+            fx_sources[0] = att[0]->image; fx_sources[1] = att[1]->image;
+        }
+    }
+#endif
     scene_pass_begin(&scene_pass, g_present_count, eligible ? (uintptr_t)st.rt.color[0] : 0, (uintptr_t)st.rt.depth, eligible);
     // Only full-size single-sample base views can be sampled this way.
     // In particular, MSAA depth is attachment-only. Never make it readable.
@@ -4277,6 +4356,40 @@ static bool ui_edge_nudge(float *m) {
     return moved;
 }
 
+// (debug) F10: each lit draw's material colour and lights (issues #569, #619; what they should be: hle/chardump.c). The game
+// writes these blocks for every draw. 10: the material, floats 1-3 its colour (a dye, hair, skin, fur; white: none). 11: up to
+// 8 lights of 12 float4: direction in 1, colour x (1 + balance) in 2. 9: float4 3-5 the sky light (w its mean). "sent": the GPU's
+// copy of the block is the same as the game's memory now; "SENT OTHER": not, with the colour the GPU has.
+static void dump_character(ShaderInfo *fi, uint64_t hash, uint32_t count) {
+    if ((~fi->cbuf_mask & (1u << 10 | 1u << 11)) || fi->cbuf_size[10] < 0xC0) return;
+    const float *f[2];
+    char sent[2][64];
+    for (int i = 0; i < 2; i++) {
+        Range r = st.ubuf[1][10 + i - 3];
+        uint64_t size = fi->cbuf_size[10 + i];  // (as cbuf_info)
+        if ((fi->cbuf_dynamic & (1u << (10 + i))) && r.size) size = r.size > 0x10000 ? 0x10000 : r.size;
+        if (size > r.size && r.size) size = r.size;
+        if (size < 0x30) return;
+        if (!guest_range_ok(r.addr, size < 0x600 ? 0x600 : size)) { LOG("[dump] char %016llx count %u: block %d MISSING (%llx)\n", (unsigned long long)hash, count, 10 + i, (unsigned long long)r.addr); return; }
+        f[i] = (const float *)G2H((uint32_t)r.addr);
+        const float *g = guest_copy_sent(r.addr, size);
+        if (!g) snprintf(sent[i], sizeof sent[i], "sent ?");
+        else if (!memcmp(g, f[i], size)) snprintf(sent[i], sizeof sent[i], "sent");
+        else snprintf(sent[i], sizeof sent[i], "SENT OTHER %.3f %.3f %.3f", g[i ? 8 : 1], g[i ? 9 : 2], g[i ? 10 : 3]);
+    }
+    char lights[300] = "";
+    int n = 0;
+    for (int l = 0; l < 8; l++) {
+        const float *c = f[1] + 48 * l + 8;
+        if (c[0] != 0.0f || c[1] != 0.0f || c[2] != 0.0f) n += snprintf(lights + n, sizeof lights - n, " %.3g/%.3g/%.3g", c[0], c[1], c[2]);
+        if (n > (int)sizeof lights - 40) break;
+    }
+    Range sky = st.ubuf[1][9 - 3];
+    const float *s = guest_range_ok(sky.addr, 0x60) ? (const float *)G2H((uint32_t)sky.addr) : NULL;
+    LOG("[dump] char %016llx count %u: colour %.3f %.3f %.3f %s | lights%s %s | sky %.3g %.3g %.3g\n", (unsigned long long)hash, count,
+        f[0][1], f[0][2], f[0][3], sent[0], n ? lights : " NONE", sent[1], s ? s[15] : 0, s ? s[19] : 0, s ? s[23] : 0);
+}
+
 // Constant buffer k of a stage: 0 the driver's (storage buffer table, compute group counts), 1 the compiler constants
 // stored after the shader code, 3.. the game's bound uniform buffers. Copied into transient memory.
 static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32_t gx, uint32_t gy, uint32_t gz) {
@@ -5620,6 +5733,7 @@ static void draw(CmdRec *r, bool indexed) {
             (unsigned long long)st.program->stages[0].code_addr, (unsigned long long)st.program->stages[1].code_addr,
             (unsigned long long)prog_fs_hash(pr), count, inst, mode, k.depth_test, k.depth_write, k.depth_op, k.stencil_test,
             k.blend_on, dump_draw_info);
+    if (g_dump_active && st.rt.ncolor) dump_character(pr->fi, prog_fs_hash(pr), count);
     if (g_dump_active && !st.rt.ncolor && getenv("MHGU_DUMP_VERBOSE")) {  // (debug) depth-only passes: every draw
         Range v0 = st.vbuf[k.attr_bind[0] < 16 ? k.attr_bind[0] : 0];
         LOG("[dump]   draw vs %llx vp %.0f,%.0f %.0fx%.0f sc %d,%d %dx%d count %u inst %u vb %llx clamp %d\n",

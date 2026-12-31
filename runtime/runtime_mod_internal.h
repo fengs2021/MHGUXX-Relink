@@ -9,9 +9,13 @@
 
 #include "mod_api.h"
 #include "mod_native_resources.h"
+#include "mod_ldn_status.h"
+#include "net/ldn_mod.h"
+#include "mod_quest_party.h"
 #include "mod_native_content.h"
 #include "mod_native_pcm.h"
 #include "mod_native_gameplay.h"
+#include "mod_native_guest_raw.h"
 #include "mod_native_monster.h"
 #include "runtime_mod.h"
 #include "runtime_mod_ui.h"
@@ -65,9 +69,9 @@ struct RmMod {
     int rollback_done;
     RmControllerV1 controller;
     int controller_panel;
-    bool controller_ready, registration_events;
-    char *batches[8];
-    unsigned batch_count, batch_bytes, style_batch, think_batch;
+    bool controller_ready, registration_events, style_hooks_ready;
+    char **batches;
+    unsigned batch_count, batch_cap, style_batch, think_batch;
     void *style_module;
     uint32_t style_size;
     RmMonsterThinkV1 monster_think;
@@ -121,6 +125,9 @@ int rm_host_ui_font_load_mem(RmMod *mod, const void *data, uint32_t len, float s
 int rm_host_ui_font_load_builtin(RmMod *mod, const char *name, float size_px);
 int rm_host_ui_font_use(RmMod *mod, int handle);
 uint32_t rm_monster_batch_owner(void);
+struct Cpu;
+int gu_town_call(struct Cpu *cpu, uint32_t slot, uint32_t retail, RmTownV1 *out);
+int rm_host_town_key(const char *local, uint32_t len, char key[96], bool npc);
 typedef struct {
     RmMonsterActionStateV1 slots[RM_ACTION_SLOTS];
     uint32_t count;
@@ -193,7 +200,13 @@ int rm_host_hit_context(RmMod *mod, long long call_id, RmHitInfo *out, RmHitDeta
 int rm_host_call_arg(RmMod *mod, long long call_id, int idx, uint32_t *out);
 int rm_host_call_set_arg(RmMod *mod, long long call_id, int idx, uint32_t value);
 int rm_host_call_result(RmMod *mod, long long call_id, uint32_t *out);
+int rm_host_call_result_at(RmMod *mod, long long call_id, int idx, uint32_t *out);
 int rm_host_call_set_result(RmMod *mod, long long call_id, uint32_t value);
+int rm_host_call_set_result_at(RmMod *mod, long long call_id, int idx, uint32_t value);
+int rm_host_call_arg_vfp(RmMod *mod, long long call_id, int idx, uint32_t *out);
+int rm_host_call_set_arg_vfp(RmMod *mod, long long call_id, int idx, uint32_t value);
+int rm_host_call_result_vfp(RmMod *mod, long long call_id, int idx, uint32_t *out);
+int rm_host_call_set_result_vfp(RmMod *mod, long long call_id, int idx, uint32_t value);
 int rm_host_call_next(RmMod *mod, long long call_id);
 int rm_host_call_skip(RmMod *mod, long long call_id, uint32_t value);
 int rm_host_setting_add(RmMod *mod, const RmSettingSpec *spec, int *out_slot);
@@ -246,13 +259,23 @@ void rm_host_net_close(int handle);
 int rm_host_net_resolve(const char *host, char *out, int outsz);
 // LDN virtual-network UDP sockets (rm.net_ldn_*; runtime_mod_net.c; ops bound from main.c). Returns handle 1..16 or 0;
 // send/sendto return bytes or -1; recv returns bytes (0 = empty datagram), -1 = no data, -2 = error.
-struct RmNetLdnOps;
-void rm_net_ldn_bind(const struct RmNetLdnOps *ops);
+#define RM_LDN_MAX 16
+typedef struct {
+    char owner[sizeof(((RmMod *)0)->id)];
+    int handle;
+    uint16_t port;
+    bool shared, have_traffic;
+    RmLdnTraffic traffic;
+} RmLdnBinding;
+int rm_net_ldn_bindings(RmLdnBinding out[RM_LDN_MAX]);
 int rm_host_net_ldn_open(RmMod *mod, int port, int *out_port);
 int rm_host_net_ldn_send(RmMod *mod, int handle, const void *data, int len);
 int rm_host_net_ldn_sendto(RmMod *mod, int handle, const char *ip, int port, const void *data, int len);
 int rm_host_net_ldn_recv(RmMod *mod, int handle, void *buf, int max, char *ip_out, int ipsz, int *port_out);
 int rm_host_net_ldn_close(RmMod *mod, int handle);
+int rm_host_net_ldn_status(RmMod *mod, RmNetLdnStatusV1 *out);
+bool rm_ldn_quest_state(unsigned *pending);
+int rm_host_quest_party(RmMod *mod, RmQuestPartyV1 *out);
 void rm_net_ldn_drop_owner(RmMod *mod);
 int rm_host_save_exists(const char *rel);
 int rm_host_save_tx_begin(void);
@@ -300,10 +323,14 @@ float rm_host_ui_content_h(void);
 int rm_host_ui_tree(const char *label);
 void rm_host_ui_tree_end(void);
 int rm_host_hook_add_addr(RmMod *mod, uint32_t addr, int phase, int priority, int fn_ref, int flags, int *out_handle);
+uint32_t rm_host_style_query(uint32_t actor);
+int rm_host_style_filter(RmMod *mod, int handle, uint32_t style_id, uint32_t actor_arg);
 int rm_host_hook_remove(RmMod *mod, int handle);
 uint32_t rm_host_game_base(void);
 uint32_t rm_host_point_addr(const char *name);
 int rm_host_guest_call(RmMod *mod, uint32_t addr, const uint32_t *args, int nargs, uint32_t *out);
+// Raw full-frame guest call (rm_native_guest_call_raw_v1 / rm.guest_call_raw / rm_call_point_raw).
+int rm_host_guest_call_raw(RmMod *mod, const RmGuestCallRawV1 *in, RmGuestResultRawV1 *out);
 // Call a game function from a game-thread hook/event. original != 0 bypasses all hooks at the entry (replay path).
 int rm_host_guest_call_original(RmMod *mod, uint32_t addr, const uint32_t *args, int nargs, uint32_t *out);
 int rm_host_call_point(RmMod *mod, const char *name, const uint32_t *args, int nargs, int original, uint32_t *out);
@@ -311,7 +338,9 @@ int rm_host_guest_call_fp(RmMod *mod, uint32_t addr, const uint32_t *ints, int n
                           const float *floats, int nfloats, const double *doubles, int ndoubles,
                           uint32_t *out_r0, float *out_f0, double *out_d0);
 uint32_t rm_host_guest_alloc(RmMod *mod, uint32_t size);
-// Cross-mod content ID claims (weapon_piece/icon_slot/style_id/model_id); released on mod rollback/shutdown.
+// Cross-mod content ID claims; released on mod rollback/shutdown. U28a: host-side IDs are u32 for the 8 catalog-only
+// kinds (item/equipment/trait/monster/quest/map/recipe 0x100..0xffffffff, custom 1..0xffffffff); guest-bound kinds
+// (weapon_piece/icon_slot/style_id/model_id/weapon_type) keep their u16/u8 ranges and reject >0xffff (>255 for icon).
 int rm_host_content_claim(RmMod *mod, const char *kind, uint32_t id);
 int rm_host_content_alloc(RmMod *mod, const char *kind, uint32_t first, uint32_t last, uint32_t *out);
 void rm_host_claims_release(RmMod *mod);
@@ -327,6 +356,7 @@ int rm_host_register_content(RmMod *mod, const char *json, size_t len);
 int rm_host_register_style_module(RmMod *mod, const char *json, size_t len, const void *image, size_t bytes);
 const void *rm_style_batch(uint32_t *bytes);
 void rm_host_content_error(const char *reason, size_t len);
+void rm_host_content_note(uint32_t kind, uint32_t id, const char *bank, size_t len);
 int rm_host_content_meta_set(RmMod *mod, const char *kind, uint32_t id, const char *json);
 const char *rm_host_content_meta_get(const char *kind, uint32_t id, const char **owner);
 int rm_host_content_meta_count(const char *kind);
@@ -348,6 +378,12 @@ int rm_host_wasm_call_arg(RmMod *mod, long long call_id, int idx, uint32_t *out)
 int rm_host_wasm_call_set_arg(RmMod *mod, long long call_id, int idx, uint32_t value);
 int rm_host_wasm_call_result(RmMod *mod, long long call_id, uint32_t *out);
 int rm_host_wasm_call_set_result(RmMod *mod, long long call_id, uint32_t value);
+int rm_host_wasm_call_result_at(RmMod *mod, long long call_id, int idx, uint32_t *out);
+int rm_host_wasm_call_set_result_at(RmMod *mod, long long call_id, int idx, uint32_t value);
+int rm_host_wasm_call_arg_vfp(RmMod *mod, long long call_id, int idx, uint32_t *out);
+int rm_host_wasm_call_set_arg_vfp(RmMod *mod, long long call_id, int idx, uint32_t value);
+int rm_host_wasm_call_result_vfp(RmMod *mod, long long call_id, int idx, uint32_t *out);
+int rm_host_wasm_call_set_result_vfp(RmMod *mod, long long call_id, int idx, uint32_t value);
 int rm_host_wasm_call_next(RmMod *mod, long long call_id);
 int rm_host_wasm_call_skip(RmMod *mod, long long call_id, uint32_t value);
 int rm_host_guest_scan(RmMod *mod, const void *pat, int plen, uint32_t start, uint32_t size, uint32_t *out, int max);
